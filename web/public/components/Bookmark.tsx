@@ -1,0 +1,24 @@
+// 收藏按鈕（只有登入的會員看得到）
+import { useState } from "react";
+import { useBookmark } from "@/lib/bookmarks";
+
+export default function Bookmark({ id, className }: { id: number; className?: string }) {
+  const { show, on, toggle } = useBookmark(id);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  if (!show) return null;
+  return (
+    <button type="button" className={`bm${on ? " on" : ""}${className ? " " + className : ""}`} aria-pressed={on} disabled={busy}
+            title={err || (on ? "取消收藏" : "收藏這篇")} aria-label={on ? "取消收藏" : "收藏這篇"}
+            onClick={async (e) => {
+              e.preventDefault(); e.stopPropagation();
+              setBusy(true); setErr("");
+              try { await toggle(); } catch (x: any) { setErr(x.message); alert(x.message); } finally { setBusy(false); }
+            }}>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill={on ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+        <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4.5L5 21V4a1 1 0 0 1 1-1z" />
+      </svg>
+      <span>{on ? "已收藏" : "收藏"}</span>
+    </button>
+  );
+}

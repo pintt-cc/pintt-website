@@ -1,0 +1,309 @@
+name: pintt
+
+# 由 scripts/deploy.sh 帶入
+x-build-args: &build_args
+  GIT_COMMIT: ${GIT_COMMIT:-dev}
+  BUILD_TIME: ${BUILD_TIME:-dev}
+
+x-hardened: &hardened
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  db:
+    <<: *hardened
+    image: postgres:17.12-bookworm
+    # 官方映像需要這些權限來切換到 postgres 使用者並設定資料目錄
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    environment:
+      POSTGRES_USER: pintt_owner
+      POSTGRES_DB: pintt
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_owner_pw
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --data-checksums"
+    secrets: [db_owner_pw, db_crawler_pw, db_public_pw]
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    tmpfs: [/var/run/postgresql, /tmp]
+    networks: [backend]
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "pintt_owner", "-d", "pintt"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 一次性：套用 db/migrations（已套用的會跳過），完成後其他服務才啟動
+  migrate:
+    <<: *hardened
+    image: postgres:17.12-bookworm
+    restart: "no"
+    user: "65532:65532"
+    entrypoint: ["sh", "/migrate.sh"]
+    depends_on:
+      db: { condition: service_healthy }
+    volumes:
+      - ./db/migrate.sh:/migrate.sh:ro
+      - ./db/migrations:/migrations:ro
+    secrets: [db_owner_pw, db_crawler_pw, db_public_pw, db_imager_pw, db_admin_pw, db_notifier_pw, db_member_pw, db_backup_pw]
+    networks: [backend]
+
+  crawler:
+    <<: *hardened
+    build: { context: ., target: crawler, args: *build_args }
+    image: pintt-crawler:dev
+    user: "65532:65532"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      DB_HOST: db
+      DB_NAME: pintt
+      DB_USER: pintt_crawler
+      DB_PASSWORD_FILE: /run/secrets/db_crawler_pw
+      IP_KEY_FILE: /run/secrets/ip_key
+      RUST_LOG: info
+    secrets: [db_crawler_pw, ip_key]
+    # backend 是內部網路（連不到外網）；egress 只給需要連外的服務
+    networks: [backend, egress]
+
+  imager:
+    <<: *hardened
+    build: { context: ., target: imager, args: *build_args }
+    image: pintt-imager:dev
+    user: "65532:65532"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      DB_HOST: db
+      DB_NAME: pintt
+      DB_USER: pintt_imager
+      DB_PASSWORD_FILE: /run/secrets/db_imager_pw
+      # 圖片儲存後端；之後換地方存時改這裡（目前只有 local）
+      IMAGE_STORE: local
+      IMAGE_DIR: /data/images
+      # 解開資料庫裡加密的 R2 金鑰
+      SECRETS_KEY_FILE: /run/secrets/secrets_key
+      RUST_LOG: info
+    secrets: [db_imager_pw, secrets_key]
+    volumes:
+      - images:/data/images
+    # 解碼大圖需要記憶體，但要設上限避免拖垮主機
+    mem_limit: 1g
+    pids_limit: 64
+    networks: [backend, egress]
+
+  admin-api:
+    <<: *hardened
+    build: { context: ., target: admin-api, args: *build_args }
+    image: pintt-admin-api:dev
+    user: "65532:65532"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      DB_HOST: db
+      DB_NAME: pintt
+      DB_USER: pintt_admin
+      DB_PASSWORD_FILE: /run/secrets/db_admin_pw
+      IP_KEY_FILE: /run/secrets/ip_key
+      TOTP_KEY_FILE: /run/secrets/totp_key
+      SECRETS_KEY_FILE: /run/secrets/secrets_key
+      AGENT_SOCKET: /run/pintt-ops/agent.sock
+      LISTEN: 0.0.0.0:8081
+      # 只信任 admin-web（Caddy）設定的 X-Real-IP
+      TRUST_PROXY: "true"
+      ALLOWED_ORIGIN: ${ADMIN_ORIGINS:?請在 .env 設定 ADMIN_ORIGINS（見 .env.example）}
+      RUST_LOG: info
+    secrets: [db_admin_pw, ip_key, totp_key, secrets_key]
+    volumes:
+      - ops-sock:/run/pintt-ops
+    mem_limit: 512m
+    pids_limit: 64
+    # 只在內部網路：連不到外網，也沒有對外連接埠；之後由後台前端的反向代理接進來
+    networks: [backend]
+
+  admin-web:
+    <<: *hardened
+    build: { context: ./web/admin }
+    image: pintt-admin-web:dev
+    user: "65532:65532"
+    depends_on: [admin-api, public-web, member-api]
+    secrets: [admin_tls_crt, admin_tls_key]
+    tmpfs: [/tmp]
+    mem_limit: 256m
+    pids_limit: 64
+    # 只開在內網：區網 IP 與 Tailscale IP（可用 .env 覆寫）
+    ports:
+      - "${ADMIN_BIND_LAN:?請在 .env 設定 ADMIN_BIND_LAN}:9443:9443"
+      - "${ADMIN_BIND_TS:?請在 .env 設定 ADMIN_BIND_TS}:9443:9443"
+      # 公開站（內網預覽）
+      - "${ADMIN_BIND_LAN}:9444:9444"
+      - "${ADMIN_BIND_TS}:9444:9444"
+    networks: [backend, edge]
+
+  # 公開站 API：資料庫角色 pintt_public 只能讀 pub.* 視圖、寫瀏覽紀錄
+  public-api:
+    <<: *hardened
+    build: { context: ., target: public-api, args: *build_args }
+    image: pintt-public-api:dev
+    user: "65532:65532"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      DB_HOST: db
+      DB_NAME: pintt
+      DB_USER: pintt_public
+      DB_PASSWORD_FILE: /run/secrets/db_public_pw
+      IP_KEY_FILE: /run/secrets/ip_key
+      # 只有 public-web 會連進來，信任它轉交的 X-Real-IP
+      TRUST_PROXY: "true"
+      LISTEN: 0.0.0.0:8082
+      RUST_LOG: info
+    secrets: [db_public_pw, ip_key]
+    mem_limit: 256m
+    pids_limit: 64
+    networks: [backend]
+
+  # 會員：註冊、Email 驗證、密碼＋TOTP 登入；要連外（Resend 寄信、Turnstile 驗證）
+  member-api:
+    <<: *hardened
+    build: { context: ., target: member-api, args: *build_args }
+    image: pintt-member-api:dev
+    user: "65532:65532"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      DB_HOST: db
+      DB_NAME: pintt
+      DB_USER: pintt_member
+      DB_PASSWORD_FILE: /run/secrets/db_member_pw
+      MEMBER_KEY_FILE: /run/secrets/member_key
+      SECRETS_KEY_FILE: /run/secrets/secrets_key
+      TRUST_PROXY: "true"
+      ALLOWED_ORIGIN: ${PUBLIC_ORIGINS:?請在 .env 設定 PUBLIC_ORIGINS（見 .env.example）}
+      LISTEN: 0.0.0.0:8083
+      RUST_LOG: info
+    secrets: [db_member_pw, member_key, secrets_key]
+    mem_limit: 256m
+    pids_limit: 64
+    networks: [backend, egress]
+
+  # 公開站前端：Next.js 伺服器端渲染，只連 public-api，沒有資料庫權限
+  public-web:
+    <<: *hardened
+    build: { context: ./web/public }
+    image: pintt-public-web:dev
+    user: "65532:65532"
+    depends_on: [public-api]
+    environment:
+      PUBLIC_API: http://public-api:8082
+    tmpfs: ["/tmp", "/app/.next/cache:mode=1777"]
+    mem_limit: 384m
+    pids_limit: 64
+    networks: [backend]
+
+  # 維運代理：唯一能碰 Docker 的元件。沒有網路，只透過 ops-sock 這個 Unix socket 提供：
+  # 主機狀態、pintt 容器狀態、日誌、重啟白名單裡的服務（不含資料庫與它自己）。
+  # 注意：Docker socket 等同主機 root 權限，所以這個服務刻意做得極小、不連網。
+  # 資料庫備份：每天 pg_dump，加密分段後存本機（backups volume）或 R2
+  backup:
+    <<: *hardened
+    build: { context: ., target: backup, args: *build_args }
+    image: pintt-backup:dev
+    user: "65532:65532"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      DB_HOST: db
+      DB_NAME: pintt
+      DB_USER: pintt_backup
+      DB_PASSWORD_FILE: /run/secrets/db_backup_pw
+      BACKUP_KEY_FILE: /run/secrets/backup_key
+      SECRETS_KEY_FILE: /run/secrets/secrets_key
+      BACKUP_DIR: /backups
+      # 異地備份讀本機圖片用（唯讀）
+      IMAGE_DIR: /data/images
+      RUST_LOG: info
+    secrets: [db_backup_pw, backup_key, secrets_key]
+    volumes:
+      - backups:/backups
+      - images:/data/images:ro
+    mem_limit: 512m
+    pids_limit: 32
+    networks: [backend, egress]
+
+  ops-agent:
+    <<: *hardened
+    build: { context: ., target: ops-agent, args: *build_args }
+    image: pintt-ops-agent:dev
+    user: "65532:65532"
+    # 主機上 docker 群組的 GID（讀寫 /var/run/docker.sock 需要）
+    group_add: ["${DOCKER_GID:-995}"]
+    network_mode: none
+    environment:
+      COMPOSE_PROJECT: pintt
+      RESTARTABLE: crawler,imager,admin-api,admin-web,notifier,public-api,public-web,member-api,backup
+      RUST_LOG: info
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ops-sock:/run/pintt-ops
+    mem_limit: 64m
+    pids_limit: 32
+
+  # 通知與異常偵測：送 ntfy（需要連外）
+  notifier:
+    <<: *hardened
+    build: { context: ., target: notifier, args: *build_args }
+    image: pintt-notifier:dev
+    user: "65532:65532"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      DB_HOST: db
+      DB_NAME: pintt
+      DB_USER: pintt_notifier
+      DB_PASSWORD_FILE: /run/secrets/db_notifier_pw
+      SECRETS_KEY_FILE: /run/secrets/secrets_key
+      AGENT_SOCKET: /run/pintt-ops/agent.sock
+      RUST_LOG: info
+    secrets: [db_notifier_pw, secrets_key]
+    volumes:
+      - ops-sock:/run/pintt-ops
+    mem_limit: 128m
+    pids_limit: 32
+    networks: [backend, egress]
+
+networks:
+  backend:
+    internal: true
+  egress: {}
+  # 對內網開放連接埠用（admin-web）
+  edge: {}
+
+volumes:
+  dbdata: {}
+  images: {}
+  ops-sock: {}
+  backups: {}
+
+secrets:
+  db_owner_pw: { file: ./secrets/db_owner_pw }
+  db_crawler_pw: { file: ./secrets/db_crawler_pw }
+  db_public_pw: { file: ./secrets/db_public_pw }
+  db_imager_pw: { file: ./secrets/db_imager_pw }
+  db_admin_pw: { file: ./secrets/db_admin_pw }
+  totp_key: { file: ./secrets/totp_key }
+  admin_tls_crt: { file: ./secrets/admin_tls_crt }
+  admin_tls_key: { file: ./secrets/admin_tls_key }
+  ip_key: { file: ./secrets/ip_key }
+  db_notifier_pw: { file: ./secrets/db_notifier_pw }
+  secrets_key: { file: ./secrets/secrets_key }
+  db_member_pw: { file: ./secrets/db_member_pw }
+  member_key: { file: ./secrets/member_key }
+  db_backup_pw: { file: ./secrets/db_backup_pw }
+  backup_key: { file: ./secrets/backup_key }

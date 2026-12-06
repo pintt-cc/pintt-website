@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/common", "crates/crawler", "crates/imager", "crates/admin-api", "crates/ops-agent", "crates/notifier", "crates/public-api", "crates/member-api", "crates/backup"]
+
+[workspace.package]
+edition = "2021"
+publish = false
+license = "AGPL-3.0-or-later"
+
+[profile.release]
+# 服務大多在等網路與資料庫，LTO 帶來的效能差異很小，卻讓每次建置慢好幾分鐘
+lto = false
+codegen-units = 16
+strip = true
+panic = "abort"
+
+# 測試時相依套件也開優化（圖片解碼、Argon2 在除錯模式下非常慢），自己的程式碼維持除錯模式
+[profile.dev.package."*"]
+opt-level = 2

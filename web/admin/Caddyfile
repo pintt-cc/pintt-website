@@ -1,0 +1,97 @@
+{
+	admin off
+	auto_https off
+	servers {
+		protocols h1 h2
+	}
+}
+
+# 後台的共用設定；參數是用戶端真實 IP 的來源
+(admin_site) {
+	encode zstd gzip
+
+	handle /api/* {
+		reverse_proxy admin-api:8081 {
+			# 覆蓋用戶端自己帶的值，admin-api 只信任這個標頭
+			header_up X-Real-IP {args[0]}
+		}
+	}
+
+	handle {
+		root * /srv/admin
+		try_files {path} {path}/index.html /404.html
+		file_server
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		?Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Cross-Origin-Opener-Policy same-origin
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+	}
+}
+
+# 後台：內網入口（區網／Tailscale，自有憑證）
+:9443 {
+	tls /run/secrets/admin_tls_crt /run/secrets/admin_tls_key {
+		protocols tls1.2 tls1.3
+	}
+	import admin_site {remote_host}
+}
+
+# 後台：Cloudflare Tunnel 入口（admin.pintt.cc）。和 :8080 一樣只在 edge 網路、不對主機開放。
+# 這個網域一定要在 Cloudflare Access 後面（只讓管理員進），後台自己的密碼＋驗證碼是第二道。
+http://:8081 {
+	import admin_site {http.request.header.CF-Connecting-IP}
+}
+
+# 公開站的共用設定；參數是用戶端真實 IP 的來源
+(public_site) {
+	encode zstd gzip
+
+	# 會員 API（註冊、登入）直接給瀏覽器呼叫
+	handle /api/m/* {
+		reverse_proxy member-api:8083 {
+			header_up X-Real-IP {args[0]}
+		}
+	}
+
+	handle {
+		reverse_proxy public-web:3000 {
+			# 覆蓋用戶端自己帶的值；public-web 轉交給 public-api（流量限制、維護模式、瀏覽紀錄）
+			header_up X-Real-IP {args[0]}
+		}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		# 圖片只連原圖（各圖床），所以 img-src 開放 https:
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-src https://challenges.cloudflare.com https://www.youtube-nocookie.com; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Cross-Origin-Opener-Policy same-origin
+		# 尚未正式上線：不讓搜尋引擎收錄
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+		-X-Powered-By
+	}
+}
+
+# 公開站：內網入口（區網／Tailscale，自有憑證）
+:9444 {
+	tls /run/secrets/admin_tls_crt /run/secrets/admin_tls_key {
+		protocols tls1.2 tls1.3
+	}
+	import public_site {remote_host}
+}
+
+# 公開站：Cloudflare Tunnel 入口。不對主機開放連接埠，只有同在 edge 網路的 cloudflared 連得到，
+# 所以可以信任 Cloudflare 帶來的 CF-Connecting-IP（真實用戶端 IP）。TLS 由 Cloudflare 處理。
+http://:8080 {
+	import public_site {http.request.header.CF-Connecting-IP}
+}

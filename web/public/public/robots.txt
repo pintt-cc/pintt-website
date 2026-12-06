@@ -1,0 +1,3 @@
+# 尚未正式上線：暫不開放收錄
+User-agent: *
+Disallow: /

@@ -1,0 +1,86 @@
+//! 常見看板的中文名稱（顯示用）。
+//!
+//! PTT 看板標題裡的中文簡稱由板主隨時修改（例如八卦板常改成玩笑字），不適合自動抓來用，
+//! 所以這裡維護一份固定的對照表。爬蟲新增看板、啟動時，會替還沒有名稱的看板填上；
+//! 已經有名稱的不會被覆蓋。不在表上的看板顯示英文板名。
+
+pub const BOARD_NAMES: &[(&str, &str)] = &[
+    ("Gossiping", "八卦"),
+    ("Stock", "股票"),
+    ("C_Chat", "希洽"),
+    ("HatePolitics", "政黑"),
+    ("SportLottery", "運彩"),
+    ("basketballTW", "台籃"),
+    ("Baseball", "棒球"),
+    ("BaseballXXXX", "四叉"),
+    ("FAPL", "英超"),
+    ("FORMULA1", "F1"),
+    ("MayDay", "五月天"),
+    ("LoL", "英雄聯盟"),
+    ("miHoYo", "米哈遊"),
+    ("Teacher", "教師"),
+    ("sex", "西斯"),
+    ("movie", "電影"),
+    ("Lakers", "湖人"),
+    ("Spurs", "馬刺"),
+    ("Warriors", "勇士"),
+    ("Marginalman", "邊緣人"),
+    ("Lifeismoney", "省錢"),
+    ("Beauty", "表特"),
+    ("car", "汽車"),
+    ("KoreaStar", "韓星"),
+    ("KoreaDrama", "韓劇"),
+    ("Japandrama", "日劇"),
+    ("PC_Shopping", "電蝦"),
+    ("nb-shopping", "筆電蝦"),
+    ("MobileComm", "通訊"),
+    ("home-sale", "房版"),
+    ("HardwareSale", "硬交"),
+    ("Gamesale", "遊戲交易"),
+    ("e-shopping", "網購"),
+    ("WomenTalk", "女孩"),
+    ("Boy-Girl", "男女"),
+    ("Tech_Job", "科技業"),
+    ("Salary", "薪水"),
+    ("Military", "軍事"),
+    ("Japan_Travel", "日旅"),
+    ("Food", "美食"),
+    ("fastfood", "速食"),
+    ("Diary", "日記"),
+    ("joke", "笑話"),
+    ("Hate", "黑特"),
+    ("Kaohsiung", "高雄"),
+    ("Tainan", "台南"),
+    ("TaichungBun", "台中"),
+    ("Taoyuan", "桃園"),
+    ("Hsinchu", "新竹"),
+    ("ChangHua", "彰化"),
+    ("ShuangHe", "雙和"),
+    ("creditcard", "信用卡"),
+    ("Bank_Service", "銀行"),
+    ("DigiCurrency", "數位貨幣"),
+    ("Option", "期權"),
+    ("Finance", "金融"),
+];
+
+/// 看板的中文名稱；不在表上回傳 None
+pub fn zh_name(board: &str) -> Option<&'static str> {
+    BOARD_NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(board)).map(|(_, t)| *t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup() {
+        assert_eq!(zh_name("Gossiping"), Some("八卦"));
+        assert_eq!(zh_name("gossiping"), Some("八卦"));
+        assert_eq!(zh_name("NoSuchBoard"), None);
+        let mut names: Vec<_> = BOARD_NAMES.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
+        names.sort();
+        let n = names.len();
+        names.dedup();
+        assert_eq!(n, names.len(), "看板重複");
+    }
+}
