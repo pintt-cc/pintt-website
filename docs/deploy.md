@@ -157,7 +157,7 @@ ssh root@<正式機> 'cd /root/pintt/pintt-mirror && docker compose run --rm adm
 
 ## 某些圖床連不上：代抓服務（pintt-catch）
 
-正式機連某個圖床有網路問題（路由不通、一直逾時）時，可以在另一台連得到的機器跑 pintt-catch（獨立的小專案，見它的 README），讓那些圖床的圖改由它代抓：
+正式機連某個圖床有網路問題（路由不通、一直逾時）時，可以在另一台連得到的機器跑 [pintt-catch](https://github.com/pintt-cc/pintt-catch)（獨立的小專案，部署方式見它的 README），讓那些圖床的圖改由它代抓：
 
 1. 在那台機器部署 pintt-catch，`.env` 的 `LISTEN` 只填內網／VPN 位址，`ALLOW_IPS` 填正式機的 IP。
 2. 後台「網站設定 → 圖片」：
