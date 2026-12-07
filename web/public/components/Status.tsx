@@ -1,10 +1,11 @@
 import Link from "next/link";
 import Layout from "./Layout";
 import Logo from "./Logo";
+import { UnlockCard } from "./MemberBoard";
 
 /** 維護中、找不到、暫時錯誤共用的畫面 */
-export default function Status({ kind, bbs, message, endsAt }: { kind: "maintenance" | "notfound" | "expired" | "error"; bbs: boolean; message?: string; endsAt?: string | null }) {
-  const title = kind === "maintenance" ? "維護中" : kind === "notfound" ? "找不到這篇" : kind === "expired" ? "已超過公開期間" : "暫時無法顯示";
+export default function Status({ kind, bbs, message, endsAt }: { kind: "maintenance" | "notfound" | "expired" | "error" | "loading"; bbs: boolean; message?: string; endsAt?: string | null }) {
+  const title = kind === "loading" ? "載入中" : kind === "maintenance" ? "維護中" : kind === "notfound" ? "找不到這篇" : kind === "expired" ? "已超過公開期間" : "暫時無法顯示";
   return (
     <Layout title={`${title} · PinTT`} bbs={bbs} noindex>
       <div className="center-box">
@@ -17,7 +18,8 @@ export default function Status({ kind, bbs, message, endsAt }: { kind: "maintena
           {kind === "expired" && "PinTT 只展示近期的熱門文章，這篇已超過展示期間。歡迎到 PTT 原站閱讀。"}
           {kind === "error" && "請稍後再試。"}
         </p>
-        {kind !== "maintenance" && <Link href="/" className="btn">回首頁</Link>}
+        {(kind === "notfound" || kind === "expired") && <UnlockCard />}
+        {kind !== "maintenance" && kind !== "loading" && <Link href="/" className="btn">回首頁</Link>}
       </div>
     </Layout>
   );

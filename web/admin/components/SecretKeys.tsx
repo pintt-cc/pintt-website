@@ -5,6 +5,7 @@ import { fmtTime, get, put } from "@/lib/api";
 const SECRETS: [string, string, string][] = [
   ["resend.api_key", "Resend API Key", "寄會員驗證信、線上申請的確認信與通知信"],
   ["turnstile.secret_key", "Turnstile Secret Key", "註冊與線上申請的防機器人驗證（site key 在下方「會員」）"],
+  ["mail.password", "客服信箱密碼", "Lark 的應用程式密碼（IMAP／SMTP 用，不是登入密碼）；信箱設定在下方「信箱」"],
 ];
 
 export default function SecretKeys({ editable }: { editable: boolean }) {

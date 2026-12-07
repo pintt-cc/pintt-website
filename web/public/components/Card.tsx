@@ -2,7 +2,7 @@ import Link from "next/link";
 import Bookmark from "./Bookmark";
 import Sparkline from "./Sparkline";
 import Thumbs from "./Thumbs";
-import { articleHref, fmtShort, num } from "@/lib/format";
+import { articleHref, fmtShort, num, titleOf } from "@/lib/format";
 import type { Item } from "@/lib/types";
 import { mergePushes } from "@/lib/pushes";
 
@@ -20,7 +20,7 @@ export default function Card({ a, index }: { a: Item; index: number }) {
       <div className="card-body">
         <div className="card-head">
           <span className="chip">{a.board_title}</span>
-          <Link href={href} className="card-title">{a.title}</Link>
+          <Link href={href} className="card-title">{titleOf(a.title)}</Link>
           <Bookmark id={a.id} className="push-right" />
         </div>
         <div className="meta">

@@ -7,6 +7,44 @@ import { can, useMe } from "@/lib/me";
 
 const LATEST = "latest";
 
+/** 瀏覽紀錄（公開站文章頁）：審核員以上可看統計與雜湊；超級管理員可解密 IP（寫稽核紀錄） */
+function Pageviews({ id, canIps }: { id: number; canIps: boolean }) {
+  const [pv, setPv] = useState<any>(null);
+  const [err, setErr] = useState("");
+  const load = (ips: boolean) => get(`/articles/${id}/pageviews${ips ? "?ips=1" : ""}`).then(setPv).catch((e) => setErr(e.message));
+  if (err) return <p className="error">{err}</p>;
+  if (!pv) return <button className="secondary small" onClick={() => load(false)}>載入瀏覽紀錄</button>;
+  const max = Math.max(1, ...pv.days.map((d: any) => d.views));
+  return (
+    <>
+      <p>共 <strong>{pv.total}</strong> 次瀏覽、<strong>{pv.visitors}</strong> 個不同訪客
+        {pv.first_at && <span className="muted small">（{fmtTime(pv.first_at)} ～ {fmtTime(pv.last_at)}）</span>}</p>
+      {pv.days.length > 0 && (
+        <table>
+          <thead><tr><th>日期</th><th>瀏覽</th><th>訪客</th><th></th></tr></thead>
+          <tbody>
+            {pv.days.map((d: any) => (
+              <tr key={d.day}><td className="nowrap">{d.day}</td><td>{d.views}</td><td>{d.visitors}</td>
+                <td style={{ width: "50%" }}><span style={{ display: "block", height: 8, borderRadius: 4, background: "var(--accent, #3b4ab8)", width: `${(100 * d.views) / max}%` }} /></td></tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <h4>最近 {pv.recent.length} 筆{!pv.ips_shown && canIps && <button className="secondary small" style={{ marginLeft: 8 }} onClick={() => { if (window.confirm("解密顯示 IP？這個動作會寫入稽核紀錄。")) load(true); }}>顯示 IP</button>}</h4>
+      <table>
+        <thead><tr><th>時間</th><th>{pv.ips_shown ? "IP" : "訪客（雜湊）"}</th><th>瀏覽器</th></tr></thead>
+        <tbody>
+          {pv.recent.map((r: any, i: number) => (
+            <tr key={i}><td className="nowrap small">{fmtTime(r.at)}</td><td className="small"><code>{pv.ips_shown ? r.ip ?? "—" : r.visitor ?? "—"}</code></td>
+              <td className="small break">{r.user_agent ?? ""}</td></tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="muted small">瀏覽紀錄只用於自保與防止濫用，保留天數見網站設定 privacy.pageview_retention_days。</p>
+    </>
+  );
+}
+
 export default function Article() {
   const router = useRouter();
   const me = useMe();
@@ -208,6 +246,13 @@ export default function Article() {
           ))}
         </tbody>
       </table>
+
+      {can(me, "reviewer") && (
+        <>
+          <h3>瀏覽紀錄</h3>
+          <Pageviews id={id} canIps={can(me, "super")} />
+        </>
+      )}
 
       {maskUser !== undefined && (
         <MaskUserDialog

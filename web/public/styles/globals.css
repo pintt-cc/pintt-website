@@ -344,3 +344,59 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--hot); outline-o
 .pintt-home { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 14px; border-radius: 14px; background: #000; border: 1px solid #1d1d2b; color: #c9ccd6; font-size: 12px; transition: transform .15s; }
 .pintt-home:hover { transform: translateY(-2px); }
 .pintt-home .hint { color: #8a8ea0; }
+
+/* 解鎖提示（沒登入時） */
+.unlock { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 18px 20px; border-radius: 16px; background: var(--surface); border: 1px dashed var(--hot); }
+.unlock.compact { padding: 10px 14px; border-radius: 12px; }
+.unlock-icon { font-size: 22px; }
+.unlock.compact .unlock-icon { font-size: 16px; }
+.unlock-text { display: flex; flex-direction: column; gap: 2px; flex: 1 1 220px; }
+.unlock-actions { display: flex; gap: 8px; }
+.center-box .unlock { text-align: left; }
+
+/* 看板全部文章（仿 PTT 文章列表：左邊推文數、爆） */
+.mlist { display: flex; flex-direction: column; gap: 8px; }
+.mrow { display: flex; align-items: center; gap: 14px; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+.mrow:hover .mtitle { text-decoration: underline; text-underline-offset: 3px; }
+.mnet { flex: none; width: 34px; text-align: center; font-family: var(--mono); font-weight: 700; color: var(--push); }
+.mnet.hot { color: var(--hot); }
+.mmain { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.mtitle { font-weight: 600; line-height: 1.45; }
+.mmeta { font-size: 12.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.mtag { font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: var(--chip-bg); color: var(--chip-text); }
+.mtag.del { background: var(--hot-bg); color: var(--hot); }
+.mmain .ratio { height: 4px; max-width: 220px; }
+.mcounts { flex: none; display: flex; flex-direction: column; align-items: flex-end; font-size: 12.5px; gap: 2px; }
+
+/* 所有看板（仿 PTT 看板列表） */
+.boards-page { padding-top: 28px; padding-bottom: 64px; display: flex; flex-direction: column; gap: 22px; }
+.boards-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.boards-head h1 { margin: 0 0 4px; font-size: 28px; }
+.boards-head p { margin: 0; }
+.boards-tools { display: flex; gap: 10px; flex-wrap: wrap; }
+.bsearch { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 12px; border-radius: 12px; background: var(--surface); border: 1px solid var(--border); color: var(--muted); min-width: min(340px, 100%); }
+.bsearch:focus-within { border-color: var(--hot); }
+.bsearch input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 15px; }
+.bsearch kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--border); border-radius: 5px; padding: 0 6px; color: var(--muted); }
+.bgroup h2 { font-size: 15px; margin: 0 0 10px 4px; display: flex; gap: 8px; align-items: baseline; }
+.bgroup h2 .muted { font-size: 12px; font-weight: 400; }
+.btable { border-radius: 14px; overflow: hidden; background: #000; border: 1px solid #1d1d2b; font-family: var(--mono); }
+.brow { display: grid; grid-template-columns: 48px minmax(0, 190px) minmax(0, 1fr) 64px; gap: 12px; align-items: center; padding: 8px 16px; color: #c8c8c8; border-top: 1px solid #12121c; }
+.brow:first-child { border-top: 0; }
+.brow:hover, .brow:focus-visible { background: #0c1480; color: #fff; }
+.bno { color: #6c6c80; text-align: right; font-size: 12px; }
+.bname { color: #ffffff; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btitle { color: #ffff66; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btable mark { background: #ffff55; color: #000; border-radius: 2px; }
+.bheat { text-align: right; font-weight: 700; font-size: 13px; }
+.bheat.h1 { color: #9e9e9e; }
+.bheat.h2 { color: #ffff55; }
+.bheat.h3 { color: #ff5555; }
+.bheat.h4 { color: #ff5555; text-shadow: 0 0 8px rgba(255, 85, 85, .7); }
+@media (max-width: 720px) {
+  .brow { grid-template-columns: 34px minmax(0, 1fr) 48px; }
+  .brow .btitle { grid-column: 2; grid-row: 2; font-size: 12px; }
+  .brow .bheat { grid-row: 1 / span 2; grid-column: 3; }
+  .hide-sm { display: none; }
+  .mcounts { display: none; }
+}

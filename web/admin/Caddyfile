@@ -45,7 +45,15 @@
 
 # 後台：Cloudflare Tunnel 入口（admin.pintt.cc）。和 :8080 一樣只在 edge 網路、不對主機開放。
 # 這個網域一定要在 Cloudflare Access 後面（只讓管理員進），後台自己的密碼＋驗證碼是第二道。
+# 多一道保險：沒有 Access 簽發的 Cf-Access-Jwt-Assertion 標頭就拒絕，
+# 萬一 Access 被誤刪，後台也不會直接暴露。這只是防誤刪的基本檢查（只看有沒有，不驗簽章），不能取代 Access。
 http://:8081 {
+	@no_access not header Cf-Access-Jwt-Assertion *
+	handle @no_access {
+		header Content-Type "text/plain; charset=utf-8"
+		header X-Robots-Tag "noindex, nofollow"
+		respond "後台外部入口只接受經過 Cloudflare Access 的連線。" 403
+	}
 	import admin_site {http.request.header.CF-Connecting-IP}
 }
 
@@ -75,8 +83,6 @@ http://:8081 {
 		Referrer-Policy no-referrer
 		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
 		Cross-Origin-Opener-Policy same-origin
-		# 尚未正式上線：不讓搜尋引擎收錄
-		X-Robots-Tag "noindex, nofollow"
 		-Server
 		-X-Powered-By
 	}
@@ -88,6 +94,8 @@ http://:8081 {
 		protocols tls1.2 tls1.3
 	}
 	import public_site {remote_host}
+	# 內網入口一律不讓搜尋引擎收錄（對外是否收錄由網站設定 site.indexable 決定）
+	header X-Robots-Tag "noindex, nofollow"
 }
 
 # 公開站：Cloudflare Tunnel 入口。不對主機開放連接埠，只有同在 edge 網路的 cloudflared 連得到，

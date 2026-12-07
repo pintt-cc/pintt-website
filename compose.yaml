@@ -278,6 +278,21 @@ services:
     pids_limit: 32
     networks: [backend, egress]
 
+  # Cloudflare Tunnel（選用）：讓外面經由 Cloudflare 連到公開站，主機不用開任何連接埠。
+  # 預設不啟動；執行 scripts/setup-tunnel.sh 填入 token 後才會啟用（.env 的 COMPOSE_PROFILES=tunnel）。
+  # Cloudflare 後台的 Public Hostname：公開網域 → http://admin-web:8080；後台網域（一定要先加 Access）→ http://admin-web:8081
+  tunnel:
+    <<: *hardened
+    image: cloudflare/cloudflared:2026.10.7
+    profiles: [tunnel]
+    user: "65532:65532"
+    command: tunnel --no-autoupdate run --token-file /run/secrets/tunnel_token
+    secrets: [tunnel_token]
+    depends_on: [admin-web]
+    mem_limit: 128m
+    pids_limit: 64
+    networks: [edge]
+
 networks:
   backend:
     internal: true
@@ -307,3 +322,4 @@ secrets:
   member_key: { file: ./secrets/member_key }
   db_backup_pw: { file: ./secrets/db_backup_pw }
   backup_key: { file: ./secrets/backup_key }
+  tunnel_token: { file: ./secrets/tunnel_token }

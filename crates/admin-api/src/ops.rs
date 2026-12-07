@@ -154,7 +154,7 @@ pub async fn test_notification(State(state): State<AppState>, me: Admin) -> ApiR
 
 /// 後台可以設定的第三方憑證（只能寫、不能讀回）
 const SECRET_KEYS: &[&str] =
-    &[NTFY_TOKEN_KEY, "r2.access_key_id", "r2.secret_access_key", "resend.api_key", "turnstile.secret_key", "offsite.username", "offsite.password"];
+    &[NTFY_TOKEN_KEY, "r2.access_key_id", "r2.secret_access_key", "resend.api_key", "turnstile.secret_key", "offsite.username", "offsite.password", "mail.password"];
 
 #[derive(Deserialize)]
 pub struct TokenReq {

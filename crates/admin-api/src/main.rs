@@ -11,6 +11,7 @@ mod audit;
 mod auth;
 mod error;
 mod limiter;
+mod mail;
 mod members;
 mod requests;
 mod ops;
@@ -131,6 +132,7 @@ fn router(state: AppState) -> Router {
         .route("/articles/{id}/pushes/masked", get(articles::masked_pushes))
         .route("/articles/{id}/snapshot", get(articles::snapshot))
         .route("/articles/{id}/watch", post(articles::set_watch))
+        .route("/articles/{id}/pageviews", get(articles::pageviews))
         .route("/mask-rules", get(articles::rules).post(articles::create_rule))
         .route("/mask-rules/{id}", axum::routing::delete(articles::delete_rule))
         .route("/account", get(account::get).patch(account::update))
@@ -153,6 +155,10 @@ fn router(state: AppState) -> Router {
         .route("/ops/notifications/test", post(ops::test_notification))
         .route("/ops/ntfy-token", axum::routing::put(ops::set_ntfy_token))
         .route("/ops/secrets/{key}", axum::routing::put(ops::set_secret))
+        .route("/mail", get(mail::list))
+        .route("/mail/{id}", get(mail::get))
+        .route("/mail/{id}/seen", post(mail::set_seen))
+        .route("/mail/{id}/reply", post(mail::reply))
         .route("/ops/storage", get(ops::storage))
         .route("/ops/storage/r2-test", post(ops::r2_test))
         .route("/ops/storage/offsite-test", post(ops::offsite_test))

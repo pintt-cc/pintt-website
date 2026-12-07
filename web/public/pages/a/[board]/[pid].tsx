@@ -1,6 +1,6 @@
 import type { GetServerSideProps } from "next";
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Body from "@/components/Body";
 import Bookmark from "@/components/Bookmark";
 import PushText from "@/components/PushText";
@@ -10,12 +10,13 @@ import { mergePushes } from "@/lib/pushes";
 import Layout from "@/components/Layout";
 import Status from "@/components/Status";
 import { api, bbsFromCookie } from "@/lib/api";
-import { articleHref, fmtTime, num } from "@/lib/format";
+import { m } from "@/lib/member";
+import { articleHref, fmtTime, num, titleOf } from "@/lib/format";
 import type { ArticleData, Push } from "@/lib/types";
 
 type Props =
   | { ok: true; bbs: boolean; data: ArticleData }
-  | { ok: false; bbs: boolean; kind: "maintenance" | "notfound" | "expired" | "error"; message?: string; endsAt?: string | null };
+  | { ok: false; bbs: boolean; kind: "maintenance" | "notfound" | "expired" | "error"; message?: string; endsAt?: string | null; board?: string; pid?: string };
 
 export const getServerSideProps: GetServerSideProps<Props> = async ({ req, res, params }) => {
   const bbs = bbsFromCookie(req);
@@ -29,10 +30,10 @@ export const getServerSideProps: GetServerSideProps<Props> = async ({ req, res, 
   }
   if (r.kind === "expired") {
     res.statusCode = 410;
-    return { props: { ok: false, bbs, kind: "expired" } };
+    return { props: { ok: false, bbs, kind: "expired", board, pid } };
   }
   res.statusCode = r.kind === "notfound" ? 404 : 502;
-  return { props: { ok: false, bbs, kind: r.kind === "notfound" ? "notfound" : "error" } };
+  return { props: { ok: false, bbs, kind: r.kind === "notfound" ? "notfound" : "error", board, pid } };
 };
 
 /** 推文時間（"MM/DD HH:MM"）→ 發文後第幾分鐘 */
@@ -64,9 +65,21 @@ const FILTERS: [string, string][] = [["all", "全部"], ["推", "推"], ["噓", 
 export default function ArticlePage(p: Props) {
   const [filter, setFilter] = useState("all");
   const [showAll, setShowAll] = useState(false);
-  const d = p.ok ? p.data : null;
+  // 公開站沒有的文章（例如未滿 3 天、已刪除、不是爆文）：登入的會員依權限向會員 API 取
+  const [memberData, setMemberData] = useState<ArticleData | null>(null);
+  const [memberTried, setMemberTried] = useState(false);
+  const notFound = !p.ok && (p.kind === "notfound" || p.kind === "expired") && !!p.board && !!p.pid;
+  useEffect(() => {
+    if (!notFound || p.ok) return;
+    m<ArticleData>("GET", `/a/${encodeURIComponent(p.board!)}/${encodeURIComponent(p.pid!)}`)
+      .then(setMemberData)
+      .catch(() => {})
+      .finally(() => setMemberTried(true));
+  }, [notFound, p]);
+  const d = p.ok ? p.data : memberData;
   const hist = useMemo(() => (d ? histogram(new Date(d.article.posted_ts), d.pushes) : null), [d]);
-  if (!p.ok || !d) return <Status kind={p.ok ? "error" : p.kind} bbs={p.bbs} message={p.ok ? undefined : p.message} endsAt={p.ok ? undefined : p.endsAt} />;
+  if (notFound && !memberTried && !memberData) return <Status kind="loading" bbs={p.bbs} />;
+  if (!d) return <Status kind={p.ok ? "error" : p.kind} bbs={p.bbs} message={p.ok ? undefined : p.message} endsAt={p.ok ? undefined : p.endsAt} />;
   const a = d.article;
   const images = new Set(d.images);
   const list = mergePushes(d.pushes)
@@ -86,7 +99,7 @@ export default function ArticlePage(p: Props) {
   const fmtDur = (m: number) => (m < 60 ? `${m} 分鐘` : m < 1440 ? `${Math.round(m / 60)} 小時` : `${Math.round(m / 1440)} 天`);
 
   return (
-    <Layout title={`${a.title} · ${a.board_title} · PinTT`} bbs={p.bbs} site={d.site} activeBoard={a.board} boards={d.boards} ticker={d.ticker}>
+    <Layout title={`${titleOf(a.title)} · ${a.board_title} · PinTT`} bbs={p.bbs} site={d.site} activeBoard={a.board} boards={d.boards} ticker={d.ticker}>
       <div className="wrap layout">
         <main className="main">
           <nav className="meta" aria-label="麵包屑"><Link href="/">熱門</Link><span aria-hidden="true">›</span><Link href={`/b/${a.board}`}>{a.board_title} {a.board}</Link></nav>
@@ -94,11 +107,12 @@ export default function ArticlePage(p: Props) {
             <div className="art-head">
               <div className="meta">
                 <span className="chip">{a.board_title}</span>
-                <span className="chip" style={{ background: "var(--hot-bg)", color: "var(--hot)" }}>爆 {a.net}</span>
+                {a.hot_at ? <span className="chip" style={{ background: "var(--hot-bg)", color: "var(--hot)" }}>爆 {a.net}</span> : <span className="chip">推文 {a.net}</span>}
+                {memberData && <span className="chip">會員限定</span>}
                 <span>{a.author} · {fmtTime(a.posted_ts)}</span>
                 <Bookmark id={a.id} className="push-right" />
               </div>
-              <h1>{a.title}</h1>
+              <h1>{titleOf(a.title)}</h1>
               <div className="source">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M10 14 21 3M15 3h6v6M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5" /></svg>
                 <span>
@@ -190,7 +204,7 @@ export default function ArticlePage(p: Props) {
               <h2>{a.board_title}板近期爆文</h2>
               {d.related.map((r) => (
                 <Link key={r.ptt_id} href={articleHref(r.board, r.ptt_id)}>
-                  <span className="t">{r.title}</span>
+                  <span className="t">{titleOf(r.title)}</span>
                   <span className="s">
                     <span className="g">爆 {r.net}</span>
                     {r.up !== undefined && <>
@@ -218,7 +232,7 @@ export default function ArticlePage(p: Props) {
             <Link href={`/request?board=${encodeURIComponent(a.board)}&pid=${encodeURIComponent(a.ptt_id)}`} rel="nofollow" style={{ color: "var(--hot)", fontWeight: 700, fontSize: 14 }}>申請刪除／遮蔽 ›</Link>
           </section>
           <div className="pttp-sticky">
-            <PttPreview board={a.board} title={a.title} author={a.author} postedTs={a.posted_ts} body={a.body} pushes={d.pushes} href={a.source_url} />
+            <PttPreview board={a.board} title={titleOf(a.title)} author={a.author} postedTs={a.posted_ts} body={a.body} pushes={d.pushes} href={a.source_url} />
             <Link href="/" className="pintt-home" aria-label="回 PinTT 首頁">
               <Logo cell={3} />
               <span className="hint">回首頁</span>

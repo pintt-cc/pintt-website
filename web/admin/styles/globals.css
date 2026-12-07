@@ -81,6 +81,7 @@ table.settings td:nth-child(2) input, table.settings td:nth-child(2) select { wi
 .filters input { flex: 1 1 220px; }
 .badge { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px; font-size: 0.78em; border: 1px solid var(--line); color: var(--muted); }
 .badge.hot { color: #fff; background: var(--hot); border-color: var(--hot); }
+.badge.warn { color: #b45309; border-color: #d97706; }
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
 .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
@@ -158,3 +159,22 @@ table.pushes tr.gone td:last-child, table.pushes tr.gone td:nth-last-child(2) { 
 .progress .bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .progress .bar span { display: block; height: 100%; background: var(--accent); transition: width .4s; }
 @media (max-width: 640px) { .secret-row { grid-template-columns: 1fr auto; } .secret-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; } }
+
+/* 客服信箱 */
+.mailbox { display: grid; grid-template-columns: minmax(260px, 380px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.mail-list { display: flex; flex-direction: column; gap: 4px; max-height: 80vh; overflow-y: auto; }
+.mail-item { display: flex; flex-direction: column; gap: 2px; text-align: left; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.mail-item.on { border-color: var(--accent, #3b4ab8); }
+.mail-item.unread .mi-subject, .mail-item.unread .mi-from { font-weight: 700; }
+.mi-top { display: flex; justify-content: space-between; gap: 8px; font-size: 0.85em; }
+.mi-from { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mi-time { color: var(--muted); white-space: nowrap; }
+.mi-subject { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mi-snippet { color: var(--muted); font-size: 0.82em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mail-head { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 0.9em; margin: 0 0 10px; }
+.mail-head dt { color: var(--muted); }
+.mail-head dd { margin: 0; word-break: break-all; }
+.mail-text { white-space: pre-wrap; word-break: break-word; max-height: 60vh; overflow-y: auto; }
+.mail-reply { border-left: 3px solid var(--line); padding-left: 10px; margin: 8px 0; }
+.mail-compose { width: 100%; font: inherit; }
+@media (max-width: 900px) { .mailbox { grid-template-columns: 1fr; } }

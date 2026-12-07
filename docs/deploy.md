@@ -103,24 +103,14 @@ ssh root@<正式機> 'cd /root/pintt/pintt-mirror && docker compose run --rm adm
 步驟：
 
 1. Cloudflare 後台 → Zero Trust → Networks → Tunnels → 建立 tunnel（cloudflared），複製 token。
-2. 正式機上另開一個資料夾放 cloudflared（不放在 PinTT 的 compose 裡，換 tunnel 不用動網站）：
+2. 在正式機的專案資料夾執行 `scripts/setup-tunnel.sh`，貼上 token（畫面不會顯示）。
+   它會把 token 存到 `secrets/tunnel_token`、在 `.env` 加上 `COMPOSE_PROFILES=tunnel`，然後啟動 `tunnel` 服務
+   （cloudflared，和其他容器一樣唯讀、移除 capabilities、非 root）。之後 `scripts/deploy.sh`、`docker compose up -d` 都會一起管理它。
+   換 token：`scripts/setup-tunnel.sh --replace`。不用 tunnel 的話什麼都不用做，預設不會啟動。
 
-   ```yaml
-   # compose.yaml
-   services:
-     tunnel:
-       image: cloudflare/cloudflared:2026.10.7
-       restart: unless-stopped
-       command: tunnel --no-autoupdate run --token-file /run/tunnel-token
-       volumes:
-         - ./secrets/tunnel-token:/run/tunnel-token:ro
-       networks: [pintt_edge]
-   networks:
-     pintt_edge: { external: true }
-   ```
+   > 想讓 tunnel 獨立於網站（換 tunnel 不用動網站），也可以另開一個 compose 專案跑 cloudflared，
+   > 接到 `pintt_edge` 網路（`networks: { pintt_edge: { external: true } }`），效果相同。
 
-   token 檔的擁有者要是 65532（cloudflared 映像檔的使用者）：
-   `umask 077; cat > secrets/tunnel-token`（貼上、Ctrl-D），再 `chown 65532:65532 secrets/tunnel-token`。
 3. tunnel 的 Public Hostname：你的網域 → `http://admin-web:8080`；後台網域（要的話）→ `http://admin-web:8081`。
    `.env` 的 `PUBLIC_ORIGINS`、`ADMIN_ORIGINS` 要加上這兩個網址（例如 `https://pintt.cc`、`https://admin.pintt.cc`），
    否則登入、修改等請求會被擋（Origin 不符），改完 `docker compose up -d member-api admin-api`。

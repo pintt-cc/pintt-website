@@ -211,6 +211,9 @@ impl Masker {
 fn site_info(s: &Settings) -> Value {
     json!({
         "source_url": s.text("site.source_url"),
+        "indexable": s.bool("site.indexable"),
+        // 正式網址（robots.txt、sitemap 用；不用請求帶來的 Host，避免被偽造）
+        "base_url": s.text("member.base_url"),
         "version": env!("CARGO_PKG_VERSION"),
     })
 }
@@ -525,6 +528,42 @@ async fn article(
     })))
 }
 
+/// sitemap：開放收錄時，列出公開站看得到的爆文（最多 50000 篇）與有爆文的看板
+static SITEMAP_CACHE: std::sync::Mutex<Option<(std::time::Instant, Value)>> = std::sync::Mutex::new(None);
+
+async fn sitemap(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let s = state.live.get();
+    if !s.bool("site.indexable") {
+        return Ok(Json(json!({ "indexable": false, "articles": [], "boards": [] })));
+    }
+    // 最多 5 萬筆，快取 10 分鐘（不需登入的 API，避免被大量呼叫）
+    if let Some((t, v)) = SITEMAP_CACHE.lock().unwrap().as_ref() {
+        if t.elapsed().as_secs() < 600 {
+            return Ok(Json(v.clone()));
+        }
+    }
+    let cutoff = public_cutoff(&s);
+    let articles: Vec<Value> = sqlx::query(
+        "SELECT board, ptt_id, coalesce(last_fetched_at, posted_ts) AS t FROM pub.articles
+          WHERE ($1::timestamptz IS NULL OR posted_ts >= $1) ORDER BY posted_ts DESC LIMIT 50000",
+    )
+    .bind(cutoff)
+    .fetch_all(&state.pool)
+    .await?
+    .iter()
+    .map(|r| json!({ "board": r.get::<String, _>("board"), "ptt_id": r.get::<String, _>("ptt_id"), "lastmod": r.get::<DateTime<Utc>, _>("t") }))
+    .collect();
+    let boards: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT board FROM pub.articles WHERE ($1::timestamptz IS NULL OR posted_ts >= $1) ORDER BY board",
+    )
+    .bind(cutoff)
+    .fetch_all(&state.pool)
+    .await?;
+    let v = json!({ "indexable": true, "articles": articles, "boards": boards });
+    *SITEMAP_CACHE.lock().unwrap() = Some((std::time::Instant::now(), v.clone()));
+    Ok(Json(v))
+}
+
 /// 沒有自己資料的頁面（關於、會員、申請…）用：網站資訊與看板導覽列，讓全站的看板列一致
 async fn site(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let s = state.live.get();
@@ -560,6 +599,7 @@ async fn main() -> Result<()> {
     };
     let app = Router::new()
         .route("/api/site", get(site))
+        .route("/api/sitemap", get(sitemap))
         .route("/api/home", get(home))
         .route("/api/a/{board}/{pid}", get(article))
         .route("/healthz", get(|| async { Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })) }))

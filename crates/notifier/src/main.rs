@@ -4,12 +4,14 @@
 //! - 每 60 秒檢查：爬蟲停擺、複查落後、磁碟／記憶體／負載、容器異常、登入失敗暴增；每小時驗證稽核雜湊鏈。
 //!   問題開始時通知一次，持續時依設定間隔再提醒，恢復時再通知一次。
 //! - 門檻全部來自網站設定。
+//! - 客服信箱：IMAP 收信、SMTP 寄出後台排入的回覆（見 mail.rs）。
 
 #[path = "../../ops-agent/src/proto.rs"]
 #[allow(dead_code)]
 mod proto;
 #[path = "../../ops-agent/src/client.rs"]
 mod client;
+mod mail;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -315,7 +317,7 @@ async fn main() -> Result<()> {
         .username(&env("DB_USER", "pintt_notifier"))
         .password(pw.trim())
         .application_name("pintt-notifier");
-    let pool = PgPoolOptions::new().max_connections(3).connect_with(opts).await?;
+    let pool = PgPoolOptions::new().max_connections(4).connect_with(opts).await?;
     let ctx = Ctx {
         live: Live::start(pool.clone()).await?,
         pool,
@@ -328,6 +330,13 @@ async fn main() -> Result<()> {
         agent: env("AGENT_SOCKET", "/run/pintt-ops/agent.sock"),
     };
     info!(version = env!("CARGO_PKG_VERSION"), commit = option_env!("GIT_COMMIT").unwrap_or("dev"), "pintt-notifier 啟動");
+
+    // 客服信箱（收信、寄出回覆）：獨立的背景迴圈
+    tokio::spawn(mail::run(
+        ctx.pool.clone(),
+        ctx.live.clone(),
+        std::sync::Arc::new(Cipher::from_file(&env("SECRETS_KEY_FILE", "/run/secrets/secrets_key"))?),
+    ));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut send_tick = tokio::time::interval(Duration::from_secs(15));

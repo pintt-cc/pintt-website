@@ -1,9 +1,9 @@
 //! pintt-member-api：會員帳號（註冊、Email 驗證、密碼＋TOTP 登入、復原碼）。
-//! 之後的會員功能（搜尋、看已刪除文章、備份圖片）也會掛在這裡，依每位會員的權限開關決定能看什麼。
+//! 會員閱讀（所有看板、看板文章列表、單篇文章，依每位會員的權限開關）見 reading.rs。
 //!
 //! 另外負責公開的線上申請（刪除文章、遮蔽推文），見 requests.rs。
 //!
-//! 由 Caddy 把 /api/m/* 轉進來；資料庫角色 pintt_member 只碰得到 members.* 與自己需要的金鑰。
+//! 由 Caddy 把 /api/m/* 轉進來；資料庫角色 pintt_member 只碰得到 members.*、mem.*（唯讀檢視）與自己需要的金鑰。
 
 #[path = "../../admin-api/src/error.rs"]
 #[allow(dead_code)]
@@ -18,6 +18,7 @@ mod totp;
 mod auth;
 mod bookmarks;
 mod external;
+mod reading;
 mod requests;
 
 use anyhow::{bail, Context, Result};
@@ -173,7 +174,10 @@ async fn main() -> Result<()> {
         .route("/requests/verify", post(requests::verify))
         .route("/bookmarks", get(bookmarks::list))
         .route("/bookmarks/ids", get(bookmarks::ids))
-        .route("/bookmarks/{id}", put(bookmarks::add).delete(bookmarks::remove));
+        .route("/bookmarks/{id}", put(bookmarks::add).delete(bookmarks::remove))
+        .route("/boards", get(reading::boards))
+        .route("/b/{board}", get(reading::board))
+        .route("/a/{board}/{pid}", get(reading::article));
     let app = Router::new()
         .nest("/api/m", api)
         .route("/healthz", get(|| async { Json(serde_json::json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })) }))

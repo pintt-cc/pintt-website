@@ -5,7 +5,7 @@ import LightboxHost from "./Lightbox";
 import Logo from "./Logo";
 import MemberLinks from "./MemberLinks";
 import type { Board, Brief, Site } from "@/lib/types";
-import { articleHref } from "@/lib/format";
+import { articleHref, titleOf } from "@/lib/format";
 
 export const FALLBACK_BOARDS: Board[] = [
   { name: "Gossiping", title: "八卦" },
@@ -64,12 +64,12 @@ export default function Layout({
         <title>{title}</title>
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-        {noindex && <meta name="robots" content="noindex, nofollow" />}
+        {(noindex || !site?.indexable) && <meta name="robots" content="noindex, nofollow" />}
       </Head>
       <a href="#content" className="sr-only">跳到主要內容</a>
       <div className="notice-bar" role="note">
         <div className="wrap">
-          <span>PinTT 是非營利、無廣告的學習、測試用專案{srcOk && <>，程式碼可<a href={src} rel="noopener noreferrer">在此查看</a></>}</span>
+          <span>PinTT 是非營利、無廣告的學習、測試用專案{srcOk && <>，程式碼公開在 <a href={src} rel="noopener noreferrer">GitHub</a></>}</span>
           <span className="nb-hide">本站公開頁面只收錄 30 天內的 PTT 熱門文章</span>
           <span>ID 經過匿名處理，文章與推文著作權屬原作者，可<Link href="/request" rel="nofollow">申請刪除或遮蔽</Link></span>
         </div>
@@ -79,7 +79,7 @@ export default function Layout({
           <div className="ticker-track">
             {[...ticker, ...ticker].map((k, i) => (
               <Link key={i} href={articleHref(k.board, k.ptt_id)} tabIndex={i < ticker.length ? 0 : -1} aria-hidden={i >= ticker.length}>
-                <span className="star">★</span> [{k.board_title ?? k.board}] {k.title} <span className="net">爆{k.net}</span>
+                <span className="star">★</span> [{k.board_title ?? k.board}] {titleOf(k.title)} <span className="net">爆{k.net}</span>
               </Link>
             ))}
           </div>
@@ -95,6 +95,10 @@ export default function Layout({
             ))}
           </nav>
           <div className="header-right">
+            <Link href="/boards" className="btn" aria-label="所有看板">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></svg>
+              <span className="hide-sm">所有看板</span>
+            </Link>
             <button type="button" className="btn" onClick={toggle} aria-pressed={bbs}>
               <span className="switch" aria-hidden="true" />BBS 風格
             </button>

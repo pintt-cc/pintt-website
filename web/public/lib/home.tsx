@@ -2,13 +2,14 @@ import type { GetServerSideProps } from "next";
 import Link from "next/link";
 import Card from "@/components/Card";
 import Layout from "@/components/Layout";
+import MemberBoard, { UnlockCard } from "@/components/MemberBoard";
 import Status from "@/components/Status";
 import { api, bbsFromCookie } from "@/lib/api";
-import { articleHref } from "@/lib/format";
+import { articleHref, titleOf } from "@/lib/format";
 import type { Home } from "@/lib/types";
 
 type Props =
-  | { ok: true; bbs: boolean; data: Home; board: string | null; range: string; sort: string }
+  | { ok: true; bbs: boolean; data: Home; board: string | null; range: string; sort: string; view: string }
   | { ok: false; bbs: boolean; kind: "maintenance" | "notfound" | "error"; message?: string; endsAt?: string | null };
 
 const RANGES: [string, string][] = [["today", "一天內"], ["week", "一週內"], ["month", "一個月內"]];
@@ -17,14 +18,17 @@ const one = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v);
 export const getHomeProps: GetServerSideProps<Props> = async ({ req, res, query, params }) => {
   const bbs = bbsFromCookie(req);
   const board = one(params?.board as string | undefined) ?? null;
-  const range = RANGES.some(([k]) => k === one(query.range)) ? one(query.range)! : "today";
-  const sort = one(query.sort) === "new" ? "new" : "hot";
+  // 預設：最新、一週內
+  const range = RANGES.some(([k]) => k === one(query.range)) ? one(query.range)! : "week";
+  const sort = one(query.sort) === "hot" ? "hot" : "new";
+  // 看板頁：爆文（預設）或全部文章（會員）
+  const view = board && one(query.view) === "all" ? "all" : "hot";
   const page = Math.max(1, Math.min(500, Number(one(query.page)) || 1));
   const qs = new URLSearchParams({ range, sort, page: String(page) });
   if (board) qs.set("board", board);
   const r = await api<Home>(req, `/api/home?${qs}`);
   if (r.kind === "ok") {
-    return { props: { ok: true, bbs, data: r.data, board, range, sort } };
+    return { props: { ok: true, bbs, data: r.data, board, range, sort, view } };
   }
   if (r.kind === "maintenance") {
     res.statusCode = 503;
@@ -37,18 +41,20 @@ export const getHomeProps: GetServerSideProps<Props> = async ({ req, res, query,
 
 export default function HomePage(p: Props) {
   if (!p.ok) return <Status kind={p.kind} bbs={p.bbs} message={p.message} endsAt={p.endsAt} />;
-  const { data, board, range, sort } = p;
+  const { data, board, range, sort, view } = p;
   const boardTitle = board ? data.board_title ?? board : null;
   const base = board ? `/b/${board}` : "/";
   const link = (o: Record<string, string | number>) => {
     const q = new URLSearchParams({ range, sort, ...Object.fromEntries(Object.entries(o).map(([k, v]) => [k, String(v)])) });
-    if (q.get("range") === "today") q.delete("range");
-    if (q.get("sort") === "hot") q.delete("sort");
+    if (q.get("range") === "week") q.delete("range");
+    if (q.get("sort") === "new") q.delete("sort");
     if (q.get("page") === "1") q.delete("page");
     const s = q.toString();
     return s ? `${base}?${s}` : base;
   };
-  const heading = `${boardTitle ? boardTitle + "板" : ""}${{ today: "一天內", week: "一週內", month: "一個月內" }[range]}爆文`;
+  const heading = view === "all"
+    ? `${boardTitle}板・全部文章`
+    : `${boardTitle ? boardTitle + "板" : ""}${{ today: "一天內", week: "一週內", month: "一個月內" }[range]}爆文`;
   return (
     <Layout title={`${heading} · PinTT`} bbs={p.bbs} site={data.site} boards={data.boards} activeBoard={board} ticker={data.ticker}>
       <div className="wrap layout">
@@ -59,6 +65,13 @@ export default function HomePage(p: Props) {
               <span className="live">每小時快照更新</span>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {board && (
+                <nav className="seg" aria-label="顯示">
+                  <Link href={`/b/${board}`} className={view === "hot" ? "on" : ""}>爆文</Link>
+                  <Link href={`/b/${board}?view=all`} className={view === "all" ? "on" : ""}>全部文章</Link>
+                </nav>
+              )}
+              {view === "hot" && <>
               <nav className="seg" aria-label="排序">
                 <Link href={link({ sort: "hot", page: 1 })} className={sort === "hot" ? "on" : ""}>最爆</Link>
                 <Link href={link({ sort: "new", page: 1 })} className={sort === "new" ? "on" : ""}>最新</Link>
@@ -68,11 +81,14 @@ export default function HomePage(p: Props) {
                   <Link key={k} href={link({ range: k, page: 1 })} className={range === k ? "on" : ""}>{label}</Link>
                 ))}
               </nav>
+              </>}
             </div>
           </div>
-          {data.items.length === 0 && <div className="empty">這段時間還沒有爆文。<br />試試「一週內」或「一個月內」。</div>}
-          {data.items.map((a, i) => <Card key={a.id} a={a} index={i} />)}
-          {(data.page > 1 || data.has_more) && (
+          {view === "all" && board && <MemberBoard board={board} />}
+          {view === "hot" && board && <UnlockCard compact />}
+          {view === "hot" && data.items.length === 0 && <div className="empty">這段時間還沒有爆文。<br />試試「一個月內」{board ? "或「全部文章」" : ""}。</div>}
+          {view === "hot" && data.items.map((a, i) => <Card key={a.id} a={a} index={i} />)}
+          {view === "hot" && (data.page > 1 || data.has_more) && (
             <div className="pager">
               {data.page > 1 && <Link className="btn" href={link({ page: data.page - 1 })}>‹ 上一頁</Link>}
               {data.has_more && <Link className="btn" href={link({ page: data.page + 1 })}>下一頁 ›</Link>}
@@ -85,7 +101,7 @@ export default function HomePage(p: Props) {
               <h2><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--hot)" strokeWidth="2.2" aria-hidden="true"><path d="m3 17 6-6 4 4 8-8M15 7h6v6" /></svg>竄升最快</h2>
               {data.rising.map((r) => (
                 <Link key={r.ptt_id} href={articleHref(r.board, r.ptt_id)}>
-                  <span className="t">{r.title}</span>
+                  <span className="t">{titleOf(r.title)}</span>
                   <span className="s">{r.board_title} · <span className="g">▲ {r.gain}／小時</span> · 目前 {r.net}</span>
                 </Link>
               ))}

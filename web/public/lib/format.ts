@@ -79,3 +79,6 @@ export function hostOf(url: string) {
 }
 
 export const articleHref = (board: string, pid: string) => `/a/${board}/${pid}`;
+
+/** 文章標題；PTT 上有些文章沒有標題，空白時顯示替代文字（不然連結沒有可點的地方） */
+export const titleOf = (t: string | null | undefined) => (t ?? "").trim() || "（無標題文章）";

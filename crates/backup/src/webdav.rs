@@ -40,7 +40,11 @@ impl WebDav {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .allow_non_standard_methods(true)
+            // 大檔上傳最多 5 分鐘；但連線與等回應各自有較短的上限，伺服器卡住時不用等滿 5 分鐘
             .timeout_global(Some(Duration::from_secs(300)))
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(90)))
+            .user_agent("pintt-backup/0.1 (+https://pintt.cc)")
             .max_redirects(0)
             .build()
             .into();

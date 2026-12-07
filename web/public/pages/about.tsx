@@ -1,14 +1,21 @@
 import type { GetServerSideProps } from "next";
 import Link from "next/link";
 import Layout from "@/components/Layout";
-import { bbsFromCookie } from "@/lib/api";
+import { api, bbsFromCookie } from "@/lib/api";
+import type { Site } from "@/lib/types";
 
-export const getServerSideProps: GetServerSideProps<{ bbs: boolean }> = async ({ req }) => ({ props: { bbs: bbsFromCookie(req) } });
+type Props = { bbs: boolean; site: Site | null };
+
+export const getServerSideProps: GetServerSideProps<Props> = async ({ req }) => {
+  const r = await api<{ site: Site }>(req, "/api/site");
+  return { props: { bbs: bbsFromCookie(req), site: r.kind === "ok" ? r.data.site : null } };
+};
 
 // 條款內容需與實際做法一致：公開展示期間、保存與刪除申請、瀏覽紀錄都依實際系統行為描述
-export default function About({ bbs }: { bbs: boolean }) {
+export default function About({ bbs, site }: Props) {
+  const src = site?.source_url && /^https:\/\//.test(site.source_url) ? site.source_url : null;
   return (
-    <Layout title="關於、服務條款與隱私權政策 · PinTT" bbs={bbs}>
+    <Layout title="關於、服務條款與隱私權政策 · PinTT" bbs={bbs} site={site ?? undefined}>
       <div className="wrap layout">
         <main className="main">
           <article className="art">
@@ -22,6 +29,7 @@ export default function About({ bbs }: { bbs: boolean }) {
               </ul>
               <p><strong>本網站與 PTT（ptt.cc）無任何關聯</strong>，不是 PTT 官方或其合作的服務。</p>
               <p>每篇文章都附上 PTT 原文連結，文章與推文的著作權屬於原作者。</p>
+              {src && <p>PinTT 是開放原始碼專案（AGPL-3.0），程式碼公開在 <a href={src} rel="noopener noreferrer">GitHub</a>。</p>}
               <p>本網站使用 Claude Code 輔助開發。</p>
 
               <h2 id="terms">服務條款</h2>
@@ -31,7 +39,7 @@ export default function About({ bbs }: { bbs: boolean }) {
               <ul>
                 <li>本站整理 PTT 公開看板上的熱門文章（淨推文達一定數量），提供閱讀介面，每篇都附上 PTT 原文連結。</li>
                 <li>本站是個人的學習專案，非營利、不放廣告，與 PTT（ptt.cc）無任何關聯。</li>
-                <li>公開頁面只展示發文後 30 天內的熱門文章，期滿自動從公開頁面下架，搜尋引擎也會隨之移除。</li>
+                <li>公開頁面只展示發文後 30 天內的熱門文章，期滿自動從公開頁面下架，搜尋引擎也會隨之移除。註冊會員依本站給予的權限，可以看到更多內容（例如整個看板的文章）。</li>
                 <li>本站內容不會與 PTT 即時同步，可能與原文有落差；以 PTT 原文為準。</li>
                 <li>為保護 PTT 使用者，公開頁面不顯示 IP，PTT ID 只顯示部分字元，圖片只連結到原始圖床、不在公開頁面轉存。</li>
               </ul>
@@ -58,7 +66,7 @@ export default function About({ bbs }: { bbs: boolean }) {
               <ul>
                 <li>原作者或當事人可以透過<Link href="/request">線上申請</Link>：刪除整篇文章、遮蔽某篇文章裡某個 ID 的推文（保留位置、隱藏內容），或遮蔽某個 ID 在全站的文章與推文。</li>
                 <li>申請時需選擇原因並附上證明圖片。選擇「立即處理」並驗證 Email 後立即生效；選擇「審核處理」則不需驗證 Email，由人工依收到順序審核後生效。</li>
-                <li>也可以寄信至 <a href="mailto:support@pintt.cc">support@pintt.cc</a>，請附上文章網址與理由。</li>
+                <li>線上申請無法使用時，可以寄信至備用信箱 <a href="mailto:support@pintt.cc">support@pintt.cc</a>，請附上文章網址與理由。</li>
                 <li>文章在 PTT 被刪除，或發文超過 30 天，本站也會依上述規則自動從公開頁面移除；但已被搜尋引擎或第三方快取、轉載的副本，本站無法控制。</li>
               </ul>
 
@@ -111,7 +119,11 @@ export default function About({ bbs }: { bbs: boolean }) {
                 <li>要刪除帳號，請寄信至 <a href="mailto:support@pintt.cc">support@pintt.cc</a>。</li>
               </ul>
 
-              <h3>五、Cookie</h3>
+              <h3>五、寄信給本站</h3>
+              <ul>
+                <li>寄到 support@pintt.cc 的信件由 Lark 信箱代管；本站後台會另外加密保存一份，只用來回覆與處理你的問題。</li>
+              </ul>
+              <h3>六、Cookie</h3>
               <ul>
                 <li>登入：會員登入狀態（閒置 30 天自動登出），只用於維持登入。</li>
                 <li>偏好：是否使用「BBS 風格」。</li>
@@ -119,27 +131,28 @@ export default function About({ bbs }: { bbs: boolean }) {
                 <li>本站不使用廣告或追蹤用的 Cookie。停用 Cookie 後仍可瀏覽公開頁面，但無法登入。</li>
               </ul>
 
-              <h3>六、第三方服務</h3>
+              <h3>七、第三方服務</h3>
               <ul>
                 <li>Cloudflare：網路傳輸、安全防護與防機器人驗證（Turnstile）。</li>
                 <li>Resend：寄送驗證信與申請相關信件。</li>
+                <li>Lark：客服信箱的收信與回信。</li>
                 <li>圖床與影音網站：文章中的圖片由原始圖床直接提供，YouTube 影片的預覽圖由 YouTube 提供，載入時對方會看到你的連線資訊；影片要按下播放才會載入 YouTube 播放器（youtube-nocookie.com）。</li>
                 <li>這些服務依各自的隱私權政策處理資料。本站伺服器位於臺灣以外，資料會經由上述服務跨境傳輸。</li>
               </ul>
 
-              <h3>七、資料保護與備份</h3>
+              <h3>八、資料保護與備份</h3>
               <ul>
                 <li>全站使用 HTTPS 加密傳輸；敏感資料（IP、Email、證明圖片、驗證器金鑰）加密保存。</li>
                 <li>資料庫每天備份，備份檔一律加密，可能存放於本站主機與第三方儲存空間。已刪除的資料可能在加密備份中再留存一段時間（最長約 14 天），之後隨備份輪替刪除。</li>
                 <li>沒有任何系統能保證絕對安全。若發生可能影響你權益的資料外洩，本站會在本頁或網站公告說明。</li>
               </ul>
 
-              <h3>八、資料揭露</h3>
+              <h3>九、資料揭露</h3>
               <p>除非依法令或司法、行政機關的正式要求，或為防止濫用、攻擊、違法行為所必要，本站不會向他人揭露個人資料。</p>
 
-              <h3>九、政策修改與聯絡</h3>
+              <h3>十、政策修改與聯絡</h3>
               <p>本政策修改後公布於本頁。有任何問題，請寄信至 <a href="mailto:support@pintt.cc">support@pintt.cc</a>。</p>
-              <p className="muted">本頁最後更新：2026 年 12 月。正式上線前將再經法律審閱。</p>
+              <p className="muted">本頁最後更新：2026 年 12 月。</p>
             </div>
           </article>
         </main>

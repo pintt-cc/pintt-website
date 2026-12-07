@@ -1,4 +1,4 @@
-export type Site = { version: string; source_url?: string };
+export type Site = { version: string; indexable?: boolean; base_url?: string; source_url?: string };
 export type Board = { name: string; title: string };
 export type TopPush = { tag: string; user_id: string | null; content: string | null; masked: boolean; time_text?: string };
 export type Item = {

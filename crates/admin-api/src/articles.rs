@@ -806,3 +806,65 @@ pub async fn delete_rule(State(state): State<AppState>, me: Admin, Path(rule): P
     tx.commit().await?;
     Ok(Json(json!({ "ok": true, "unmasked": unmasked.saturating_sub(remasked) })))
 }
+
+#[derive(Deserialize)]
+pub struct PageviewQuery {
+    /// 1 = 解密顯示 IP（只有超級管理員，寫稽核紀錄）
+    ips: Option<u8>,
+}
+
+/// 文章的瀏覽紀錄（公開站文章頁；保留天數見 privacy.pageview_retention_days）
+pub async fn pageviews(
+    State(state): State<AppState>,
+    me: Admin,
+    Path(id): Path<i64>,
+    Query(q): Query<PageviewQuery>,
+) -> ApiResult<Json<Value>> {
+    me.require(Role::Reviewer)?;
+    let show_ips = q.ips == Some(1);
+    if show_ips {
+        me.require(Role::Super)?;
+        audit::log(&state.pool, &me.actor(), "pageview_ips_viewed", Some("article"), Some(id.to_string()), json!({})).await?;
+    }
+    let s = sqlx::query(
+        "SELECT count(*) AS total, count(DISTINCT ip_hash) AS visitors, min(at) AS first_at, max(at) AS last_at
+           FROM ops.pageviews WHERE article_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&state.pool)
+    .await?;
+    let days: Vec<Value> = sqlx::query(
+        "SELECT (at AT TIME ZONE 'Asia/Taipei')::date::text AS day, count(*) AS n, count(DISTINCT ip_hash) AS u
+           FROM ops.pageviews WHERE article_id = $1 GROUP BY 1 ORDER BY 1",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?
+    .iter()
+    .map(|r| json!({ "day": r.get::<String, _>("day"), "views": r.get::<i64, _>("n"), "visitors": r.get::<i64, _>("u") }))
+    .collect();
+    let recent: Vec<Value> = sqlx::query(
+        "SELECT at, ip_hash, ip_enc, user_agent FROM ops.pageviews WHERE article_id = $1 ORDER BY at DESC LIMIT 200",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?
+    .iter()
+    .map(|r| {
+        let hash = r.get::<Option<Vec<u8>>, _>("ip_hash").map(|h| hex::encode(&h[..h.len().min(6)]));
+        let ip = if show_ips {
+            r.get::<Option<Vec<u8>>, _>("ip_enc")
+                .and_then(|e| state.ip_cipher.open(&e).ok())
+                .and_then(|b| String::from_utf8(b).ok())
+        } else {
+            None
+        };
+        json!({ "at": r.get::<DateTime<Utc>, _>("at"), "visitor": hash, "ip": ip, "user_agent": r.get::<Option<String>, _>("user_agent") })
+    })
+    .collect();
+    Ok(Json(json!({
+        "total": s.get::<i64, _>("total"), "visitors": s.get::<i64, _>("visitors"),
+        "first_at": s.get::<Option<DateTime<Utc>>, _>("first_at"), "last_at": s.get::<Option<DateTime<Utc>>, _>("last_at"),
+        "days": days, "recent": recent, "ips_shown": show_ips,
+    })))
+}

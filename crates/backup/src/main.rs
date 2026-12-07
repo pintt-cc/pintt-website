@@ -344,7 +344,7 @@ async fn run_backup(ctx: &Ctx, trigger: &str) -> Result<()> {
             let msg: String = format!("{e:#}").chars().take(900).collect();
             warn!(name, error = %msg, "備份失敗");
             sqlx::query("UPDATE ops.backups SET finished_at = now(), error = $2 WHERE id = $1").bind(id).bind(&msg).execute(&ctx.pool).await?;
-            enqueue(&ctx.pool, "backup", "backup.failed", "💾 資料庫備份失敗", &msg, 4, &["floppy_disk", "warning"]).await?;
+            enqueue(&ctx.pool, "alert", "alert.backup_failed", "💾 資料庫備份失敗", &msg, 4, &["floppy_disk", "warning"]).await?;
             set_status(ctx, false, serde_json::json!({ "message": format!("備份失敗：{msg}"), "name": name })).await
         }
     }
@@ -403,7 +403,7 @@ async fn offsite_failed(ctx: &Ctx, id: i64, name: &str, e: anyhow::Error) -> Res
     let msg: String = format!("{e:#}").chars().take(900).collect();
     warn!(name, error = %msg, "異地備份失敗");
     sqlx::query("UPDATE ops.backups SET offsite_error = $2 WHERE id = $1").bind(id).bind(&msg).execute(&ctx.pool).await?;
-    enqueue(&ctx.pool, "backup", "offsite.failed", "💾 異地備份失敗", &msg, 4, &["floppy_disk", "warning"]).await?;
+    enqueue(&ctx.pool, "alert", "alert.offsite_failed", "💾 異地備份失敗", &msg, 4, &["floppy_disk", "warning"]).await?;
     Ok(())
 }
 
@@ -601,7 +601,7 @@ async fn offsite_loop(ctx: Arc<Ctx>) {
                     let msg: String = format!("{e:#}").chars().take(500).collect();
                     warn!(error = %msg, "異地備份圖片失敗，10 分鐘後再試");
                     if healthy {
-                        let _ = enqueue(&ctx.pool, "backup", "offsite.failed", "💾 異地備份圖片失敗", &msg, 4, &["floppy_disk", "warning"]).await;
+                        let _ = enqueue(&ctx.pool, "alert", "alert.offsite_failed", "💾 異地備份圖片失敗", &msg, 4, &["floppy_disk", "warning"]).await;
                     }
                     let _ = offsite_status(&ctx, false, serde_json::json!({ "message": format!("圖片同步失敗：{msg}") }), false).await;
                     healthy = false;
