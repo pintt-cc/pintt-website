@@ -68,7 +68,8 @@ export default function Storage() {
   const r2Ok = r2Ready && d.r2?.ok === true;
   const local = d.by_storage.find((b: any) => b.storage === "local") ?? { count: 0, bytes: 0 };
   const remote = d.by_storage.find((b: any) => b.storage === "r2") ?? { count: 0, bytes: 0 };
-  const totalImgs = local.count + remote.count || 1;
+  const cold = d.by_storage.find((b: any) => b.storage === "offsite") ?? { count: 0, bytes: 0 };
+  const totalImgs = local.count + remote.count + cold.count || 1;
   const inTarget = s.images_r2 ? remote.count : local.count;
   const testing = d.r2?.requested_at && (!d.r2.checked_at || d.r2.requested_at > d.r2.checked_at);
   const backingUp = d.backup?.requested_at && (!d.backup.checked_at || d.backup.requested_at > d.backup.checked_at);
@@ -91,6 +92,7 @@ export default function Storage() {
         <div className="tile"><div className="label">資料庫大小</div><div className="value">{fmtBytes(d.db_bytes)}</div><div className="muted small">一律在本機</div></div>
         <div className="tile"><div className="label">圖片（本機）</div><div className="value">{fmtBytes(local.bytes)}</div><div className="muted small">{local.count.toLocaleString()} 張</div></div>
         <div className="tile"><div className="label">圖片（R2）</div><div className="value">{fmtBytes(remote.bytes)}</div><div className="muted small">{remote.count.toLocaleString()} 張</div></div>
+        <div className="tile"><div className="label">圖片（只在冷備份）</div><div className="value">{fmtBytes(cold.bytes)}</div><div className="muted small">{cold.count.toLocaleString()} 張</div></div>
       </div>
 
       <section className="panel">
@@ -146,7 +148,7 @@ export default function Storage() {
           <div className="bar"><span style={{ width: `${(100 * inTarget) / totalImgs}%` }} /></div>
           <span className="small muted">{inTarget.toLocaleString()} / {(local.count + remote.count).toLocaleString()} 張已在{s.images_r2 ? " R2" : "本機"}</span>
         </div>
-        <p className="muted small">兩邊的圖都讀得到，切換位置不會讓已存的圖消失。</p>
+        <p className="muted small">兩邊的圖都讀得到，切換位置不會讓已存的圖消失。只想用冷備份（不用 R2）時：選「本機」，並在下面的異地備份設定本機保留天數。</p>
       </section>
 
       <section className="panel">
@@ -260,9 +262,24 @@ docker compose exec -T db pg_restore -U pintt_owner -d pintt --clean --if-exists
             {s.offsite_enabled && s.offsite_images && (
               <div className="progress">
                 <div className="bar"><span style={{ width: `${Math.min(100, (100 * d.offsite_images.count) / totalImgs)}%` }} /></div>
-                <span className="small muted">{d.offsite_images.count.toLocaleString()} / {(local.count + remote.count).toLocaleString()} 張已上傳（{fmtBytes(d.offsite_images.bytes)}）</span>
+                <span className="small muted">
+                  {d.offsite_images.count.toLocaleString()} / {totalImgs.toLocaleString()} 張已備份（{fmtBytes(d.offsite_images.bytes)}）·
+                  打包 {d.packs.count.toLocaleString()} 包、{fmtBytes(d.packs.bytes)}
+                </span>
               </div>
             )}
+            <p className="muted small">圖片逐張加密後約 48 MB 打成一包上傳（不會在雲端硬碟留下上百萬個小檔）；不滿一包的最晚 6 小時內上傳。圖片被刪除後 7 天內會從包裡拿掉。</p>
+            <div className="fields inline">
+              <label>本機（或 R2）只保留最近
+                <select value={s.local_keep_days} disabled={!sup || !!busy} onChange={(e) => setting("imager.local_keep_days", Number(e.target.value), "已更新保留天數")}>
+                  {[0, 3, 7, 14, 30, 90].concat([s.local_keep_days]).filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => a - b).map((n) => <option key={n} value={n}>{n === 0 ? "全部保留（不刪）" : `${n} 天`}</option>)}
+                </select>
+              </label>
+            </div>
+            <p className="muted small">
+              超過天數、而且已經打包上傳的圖，會從本機／R2 刪掉，只留冷備份。有權限的會員在原圖失效時會看到「正在從冷備份還原…」，取回後顯示（快取閒置 7 天後清掉）。
+              {d.restores && ` 目前：等待取回 ${d.restores.waiting} 張、快取中 ${d.restores.cached} 張${d.restores.failed ? `、失敗 ${d.restores.failed} 張` : ""}。`}
+            </p>
             <p className="small muted">{lastOff ? `最近一次異地的資料庫備份：${lastOff.name}（${fmtTime(lastOff.offsite_at)}）` : s.offsite_enabled ? "資料庫備份會在下一次備份時一起上傳（也可以按上面的「立即備份」）。" : ""}</p>
           </li>
         </ol>

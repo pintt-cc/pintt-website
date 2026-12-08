@@ -5,13 +5,16 @@
 import { Fragment, useState } from "react";
 import { openLightbox, type LbImage } from "./Lightbox";
 import { YouTube } from "./PushText";
+import BackupImage, { useBackupId } from "./BackupImage";
 import { directImage, youtubeId } from "@/lib/format";
 
 const URL_RE = /(https?:\/\/[^\s<>"'）】]+)/g;
 
 function Img({ url, src, gallery }: { url: string; src: string; gallery: LbImage[] }) {
   const [bad, setBad] = useState(false);
-  if (bad) return null;
+  const backup = useBackupId(url);
+  // 原圖載入失敗：有權限的會員改看本站備份
+  if (bad) return backup ? <figure><BackupImage id={backup} /></figure> : null;
   return (
     <figure>
       <button type="button" className="img-btn" aria-label="放大圖片"

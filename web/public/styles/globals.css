@@ -70,6 +70,12 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--hot); outline-o
 .notice-bar { position: sticky; top: 0; z-index: 40; background: #111318; color: #c9ccd6; font-size: 12.5px; line-height: 1.5; border-bottom: 1px solid #23252e; }
 .notice-bar .wrap { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 18px; padding-top: 6px; padding-bottom: 6px; text-align: center; }
 .notice-bar span + span::before { content: "·"; margin-right: 18px; color: #6b6f7c; }
+.notice-bar { display: flex; align-items: center; }
+.notice-bar::before { content: ""; flex: none; width: 36px; } /* 和右邊的 × 一樣寬，文字維持置中 */
+.notice-bar .wrap { flex: 1 1 auto; min-width: 0; }
+.nb-close { flex: none; align-self: stretch; width: 36px; border: 0; background: transparent; color: #9a9eab; font-size: 18px; line-height: 1; cursor: pointer; }
+.nb-close:hover, .nb-close:focus-visible { color: #ffffff; }
+.nb-off .notice-bar { display: none; }
 .notice-bar a { color: #ffffff; text-decoration: underline; text-underline-offset: 2px; }
 @media (max-width: 720px) {
   .notice-bar { font-size: 12px; }
@@ -400,3 +406,11 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--hot); outline-o
   .hide-sm { display: none; }
   .mcounts { display: none; }
 }
+
+/* 本站備份的圖片（原圖失效時，有權限的會員看得到） */
+.backup-img { display: inline-flex; flex-direction: column; gap: 4px; }
+.backup-img img { max-width: 100%; border-radius: 6px; }
+.backup-img.small img { max-height: 120px; }
+.backup-note { font-size: 0.8em; color: var(--muted); }
+.backup-wait { display: inline-block; padding: 18px 16px; border: 1px dashed var(--border); border-radius: 8px; color: var(--muted); font-size: 0.9em; }
+.backup-wait.small { padding: 8px 10px; font-size: 0.8em; }

@@ -102,6 +102,9 @@ async fn run(ctx: &Ctx) -> Result<()> {
     let mut recompress_done = false;
     let mut dedup_done = false;
     let mut migrate_done = false;
+    // 冷備份：上次檢查「可以從本機／R2 刪掉」的圖是什麼時候；還有剩就不等
+    let mut last_evict: Option<Instant> = None;
+    let mut evict_more = false;
     let mut last_purge: Option<Instant> = None;
     let mut last_skip: Vec<String> = Vec::new();
     // 代抓設定（位址, 網域清單）；None = 剛啟動，還沒有比較基準
@@ -221,6 +224,20 @@ async fn run(ctx: &Ctx) -> Result<()> {
                     Err(e) => warn!(error = %e, "近似重複補掃失敗"),
                 }
                 if !dedup_done {
+                    continue;
+                }
+            }
+            // 空檔：已打包到異地、超過保留天數的圖，從本機／R2 刪掉（只留冷備份）
+            if evict_more || last_evict.is_none_or(|t| t.elapsed() >= Duration::from_secs(600)) {
+                last_evict = Some(Instant::now());
+                match evict_batch(ctx).await {
+                    Ok(more) => evict_more = more,
+                    Err(e) => {
+                        evict_more = false;
+                        warn!(error = %e, "移到冷備份失敗");
+                    }
+                }
+                if evict_more {
                     continue;
                 }
             }
@@ -636,6 +653,35 @@ async fn check_remote(ctx: &Ctx, conn_changed: bool, configured: bool, account: 
 
 /// 把既有圖片搬到目前的存放位置（本機 → R2，或 R2 → 本機）：
 /// 寫入 → 確認大小 → 改資料庫 → 刪原處的檔。回傳 true 代表搬完（或不需要搬）。
+/// 已打包上傳到異地（備份服務回讀驗證過）、而且建立超過 imager.local_keep_days 天的圖：
+/// 先把資料庫標成 storage = 'offsite'，再從本機／R2 刪檔。之後要看時由備份服務從異地取回。
+/// 回傳是否還有剩。0 天 = 不啟用（圖片一直留在本機／R2）。
+async fn evict_batch(ctx: &Ctx) -> Result<bool> {
+    let days = ctx.live.get().int("imager.local_keep_days");
+    if days <= 0 {
+        return Ok(false);
+    }
+    let names: Vec<String> = ctx.stores.all().iter().map(|s| s.name().to_string()).collect();
+    let batch = db::evictable(&ctx.pool, days, &names, 100).await?;
+    if batch.is_empty() {
+        return Ok(false);
+    }
+    let mut n = 0u32;
+    for (sha, storage, key) in &batch {
+        let Some(st) = ctx.stores.by_name(storage) else { continue };
+        if db::set_storage_from(&ctx.pool, sha, storage, "offsite").await? {
+            let k = key.clone();
+            // 刪檔失敗只會留下一個沒人用的檔，不影響資料
+            if let Err(e) = store::run(st, move |s| s.delete(&k)).await {
+                warn!(key = %key, error = %e, "刪除已移到冷備份的圖片檔失敗");
+            }
+            n += 1;
+        }
+    }
+    info!(n, days, "已把舊圖片移到冷備份（只留在異地）");
+    Ok(batch.len() == 100)
+}
+
 async fn migrate_batch(ctx: &Ctx) -> Result<bool> {
     let s = ctx.live.get();
     let Some(remote) = ctx.stores.remote() else { return Ok(true) };

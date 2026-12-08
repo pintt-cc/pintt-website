@@ -1,5 +1,6 @@
 //! pintt-crawler：發現新文章、立即擷取、依時程複查。
 
+mod board_dir;
 mod crypto;
 mod db;
 mod deletion;
@@ -64,15 +65,37 @@ async fn main() -> Result<()> {
 
     let discovery = tokio::spawn(discovery_loop(pool.clone(), client.clone(), live.clone()));
     let worker = tokio::spawn(worker_loop(pool.clone(), client.clone(), cipher, live));
+    let names = tokio::spawn(board_names_loop(pool.clone(), client.clone()));
     let mut term = signal(SignalKind::terminate())?;
 
     tokio::select! {
         r = discovery => error!(?r, "discovery 迴圈結束"),
         r = worker => error!(?r, "worker 迴圈結束"),
+        r = names => error!(?r, "看板名稱迴圈結束"),
         _ = term.recv() => info!("收到 SIGTERM，結束"),
         _ = tokio::signal::ctrl_c() => info!("收到 SIGINT，結束"),
     }
     Ok(())
+}
+
+/// 每小時：需要時更新看板目錄（每週一次，讀 PTT 分類看板），再替看板補上中文名稱（新加入的看板也會補到）。
+async fn board_names_loop(pool: sqlx::PgPool, client: Arc<ptt::Client>) -> Result<()> {
+    loop {
+        if let Err(e) = board_dir::sync_if_due(&pool, &client).await {
+            warn!(error = %e, "更新看板目錄失敗");
+        }
+        match db::fill_board_names(&pool).await {
+            Ok(n) if n > 0 => info!(n, "已用對照表填上看板中文名稱"),
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "填看板中文名稱失敗"),
+        }
+        match db::apply_board_directory(&pool).await {
+            Ok(n) if n > 0 => info!(n, "已用看板目錄填上看板中文名稱"),
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "用看板目錄填名稱失敗"),
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
 }
 
 async fn discovery_loop(pool: sqlx::PgPool, client: Arc<ptt::Client>, live: settings::Live) -> Result<()> {

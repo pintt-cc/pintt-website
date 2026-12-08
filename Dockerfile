@@ -45,13 +45,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM base AS build-member-api
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,sharing=locked \
-    cargo build --release --locked -p pintt-member-api && cp target/release/pintt-member-api /out-bin
+    cargo build --release --locked -p pintt-member-api && cp target/release/pintt-member-api /out-bin \
+ && mkdir -p /out/data/image-cache
 
 FROM base AS build-backup
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --release --locked -p pintt-backup && cp target/release/pintt-backup /out-bin \
- && mkdir -p /out/backups
+ && mkdir -p /out/backups /out/data/image-cache
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS crawler
 COPY --from=build-crawler /out-bin /usr/local/bin/pintt-crawler
@@ -91,6 +92,8 @@ ENTRYPOINT ["/usr/local/bin/pintt-public-api"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS member-api
 COPY --from=build-member-api /out-bin /usr/local/bin/pintt-member-api
+# 唯讀掛載的圖片快取 volume：不論誰先建立，目錄擁有者都是 65532（備份服務才寫得進去）
+COPY --from=build-member-api --chown=65532:65532 /out/data /data
 USER 65532:65532
 EXPOSE 8083
 ENTRYPOINT ["/usr/local/bin/pintt-member-api"]
@@ -99,5 +102,7 @@ ENTRYPOINT ["/usr/local/bin/pintt-member-api"]
 FROM postgres:17.12-bookworm AS backup
 COPY --from=build-backup /out-bin /usr/local/bin/pintt-backup
 COPY --from=build-backup --chown=65532:65532 /out/backups /backups
+# 冷備份取回的圖片快取（具名 volume 第一次建立時沿用這個目錄的擁有者）
+COPY --from=build-backup --chown=65532:65532 /out/data /data
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/pintt-backup"]

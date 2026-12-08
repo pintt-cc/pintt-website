@@ -38,7 +38,8 @@ compose.yaml   所有服務
 1. 在 `crates/common/src/settings.rs` 加一行 `def!(...)`：key 用 `分類.名稱`，給型別、範圍、預設值、說明。
    範圍上下限要考慮安全（例如不能讓爬蟲更快）。
 2. 程式裡用 `live.get().int("key")`／`.bool()`／`.text()` 讀（每 60 秒自動重讀）。
-3. 後台設定頁會自動出現。若要放在特定頁面（例如維運頁），用 `web/admin/components/SettingsTable.tsx` 篩選分類。
+3. 後台設定頁會自動出現。**同一個外部服務的設定放同一個分類**（例如 Turnstile 的 site key 和 secret key 都在「防機器人（Turnstile）」）。
+   分類順序與「放在別頁的分類」在 `web/admin/pages/settings.tsx` 的 `ORDER`、`ELSEWHERE`（通知、異常偵測在維運頁；備份、圖片存放在儲存與備份頁）。
 4. **重建所有 Rust 服務**（它們都編譯進同一份定義），否則舊服務會對新 key 一直警告。
 5. 設定會影響條款內容的（例如公開天數），關於頁要一起改，或讓關於頁讀設定值。
 
@@ -55,7 +56,7 @@ compose.yaml   所有服務
 ### 新增第三方金鑰
 
 改三處：admin-api `ops.rs` 的 `SECRET_KEYS`、讀它的服務的 RLS 政策（新 migration）、
-後台輸入欄位（`web/admin/components/SecretKeys.tsx`）。讀取時用 `secret_aad(key)` 當 AAD 解密。
+後台輸入欄位（`web/admin/components/SecretKeys.tsx` 的 `SECRETS`，指定它屬於哪個設定分類，會顯示在那一區）。讀取時用 `secret_aad(key)` 當 AAD 解密。
 
 ### 發通知
 

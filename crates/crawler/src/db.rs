@@ -66,7 +66,11 @@ pub async fn ensure_board(pool: &PgPool, name: &str) -> Result<(i16, bool, DateT
 pub async fn fill_board_names(pool: &PgPool) -> Result<u64> {
     let mut n = 0;
     for (name, title) in pintt_common::board_names::BOARD_NAMES {
-        n += sqlx::query("UPDATE archive.boards SET title = $2 WHERE lower(name) = lower($1) AND title IS NULL")
+        // 固定對照表優先：沒有名稱，或名稱是從 PTT 目錄來的，都換成對照表的
+        n += sqlx::query(
+            "UPDATE archive.boards SET title = $2, title_source = 'table'
+              WHERE lower(name) = lower($1) AND (title IS NULL OR title_source = 'ptt') AND title IS DISTINCT FROM $2",
+        )
             .bind(name)
             .bind(title)
             .execute(pool)
@@ -74,6 +78,19 @@ pub async fn fill_board_names(pool: &PgPool) -> Result<u64> {
             .rows_affected();
     }
     Ok(n)
+}
+
+/// 還沒有中文名（或名稱來自 PTT 目錄）的看板，用看板目錄的中文名補上／更新。回傳更新幾個。
+pub async fn apply_board_directory(pool: &PgPool) -> Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE archive.boards b SET title = d.title, title_source = 'ptt'
+           FROM archive.board_directory d
+          WHERE lower(b.name) = lower(d.name) AND d.title IS NOT NULL
+            AND (b.title IS NULL OR b.title_source = 'ptt') AND b.title IS DISTINCT FROM d.title",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected())
 }
 
 /// ALLPOST 掃描成功 = 所有啟用的看板都算掃過（給「爬蟲停擺」偵測用）

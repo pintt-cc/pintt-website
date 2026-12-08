@@ -246,7 +246,19 @@ pub async fn storage(State(state): State<AppState>, me: Admin) -> ApiResult<Json
     let backup = component_status(&state.pool, "backup").await?;
     let offsite = component_status(&state.pool, "offsite").await?;
     let (off_n, off_b): (i64, i64) =
-        sqlx::query_as("SELECT count(*), coalesce(sum(bytes), 0)::bigint FROM ops.offsite_images").fetch_one(&state.pool).await?;
+        sqlx::query_as("SELECT count(*), coalesce(sum(bytes), 0)::bigint FROM ops.offsite_images WHERE gone_at IS NULL").fetch_one(&state.pool).await?;
+    let (packs_n, packs_b, packed_n): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM ops.image_packs), (SELECT coalesce(sum(bytes), 0)::bigint FROM ops.image_packs),
+                (SELECT count(*) FROM ops.offsite_images WHERE pack_id IS NOT NULL AND gone_at IS NULL)",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    let (restore_wait, restore_cached, restore_failed): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE done_at IS NULL AND error IS NULL), count(*) FILTER (WHERE done_at IS NOT NULL),
+                count(*) FILTER (WHERE error IS NOT NULL) FROM ops.image_restores",
+    )
+    .fetch_one(&state.pool)
+    .await?;
     let backups: Vec<Value> = sqlx::query(
         r"SELECT name, target, trigger, started_at, finished_at, bytes, parts, error, deleted_at,
                  offsite_at, offsite_deleted_at, offsite_error
@@ -275,11 +287,13 @@ pub async fn storage(State(state): State<AppState>, me: Admin) -> ApiResult<Json
         "backup_hour": s.int("backup.hour"), "backup_keep": s.int("backup.keep"),
         "offsite_enabled": s.bool("offsite.enabled"), "offsite_url": s.text("offsite.url"),
         "offsite_folder": s.text("offsite.folder"), "offsite_images": s.bool("offsite.images"),
-        "offsite_keep": s.int("offsite.keep"),
+        "offsite_keep": s.int("offsite.keep"), "local_keep_days": s.int("imager.local_keep_days"),
     });
     Ok(Json(json!({
         "by_storage": by, "secrets": secrets, "r2": r2, "backup": backup, "backups": backups,
-        "offsite": offsite, "offsite_images": { "count": off_n, "bytes": off_b },
+        "offsite": offsite, "offsite_images": { "count": off_n, "bytes": off_b, "packed": packed_n },
+        "packs": { "count": packs_n, "bytes": packs_b },
+        "restores": { "waiting": restore_wait, "cached": restore_cached, "failed": restore_failed },
         "db_bytes": db_bytes, "settings": settings,
     })))
 }

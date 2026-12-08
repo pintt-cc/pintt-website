@@ -14,16 +14,23 @@ export const FALLBACK_BOARDS: Board[] = [
 ];
 
 export default function Layout({
-  title, bbs: initialBbs, site, boards, activeBoard, ticker, children, noindex,
+  title, bbs: initialBbs, site, boards, activeBoard, ticker, children, noindex, meta,
 }: {
   title: string; bbs: boolean; site?: Site; boards?: Board[]; activeBoard?: string | null; ticker?: Brief[];
   children: ReactNode; noindex?: boolean;
+  /** 分享預覽（Discord、LINE、Facebook、X 等讀 Open Graph 標籤）：說明、圖片（絕對網址）、這頁的路徑 */
+  meta?: { description?: string; image?: string; path?: string; type?: "website" | "article" };
 }) {
   const [bbs, setBbs] = useState(initialBbs);
   const toggle = () => {
     const next = !bbs;
     setBbs(next);
     document.cookie = `bbs=${next ? 1 : 0}; path=/; max-age=31536000; samesite=lax`;
+  };
+  // 置頂公告列可以關閉，記在 cookie（一年）；完整說明仍在「關於」頁
+  const closeNotice = () => {
+    document.cookie = "nb=0; path=/; max-age=31536000; samesite=lax";
+    document.documentElement.classList.add("nb-off");
   };
   // 看板列：頁面有帶就用；沒帶的頁面（關於、會員、申請…）向 API 取同一份，全站一致。
   // 取得前先用上一頁記下的（sessionStorage），都沒有才用預設三個板
@@ -58,6 +65,9 @@ export default function Layout({
     }).catch(() => {});
   }, [site, needBoards]);
   const srcOk = /^https:\/\//.test(src);
+  const base = site?.base_url && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(site.base_url.replace(/\/$/, "")) ? site.base_url.replace(/\/$/, "") : "";
+  const desc = (meta?.description ?? "PTT 熱門文章整理：熱度曲線、推噓統計、推文整理、BBS 風格。與 PTT 官方無關。").slice(0, 200);
+  const ogImage = meta?.image && /^https:\/\//.test(meta.image) ? meta.image : base ? `${base}/og-logo.png` : "";
   return (
     <div className={"app" + (bbs ? " bbs" : "")}>
       <Head>
@@ -65,6 +75,17 @@ export default function Layout({
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
         {(noindex || !site?.indexable) && <meta name="robots" content="noindex, nofollow" />}
+        {/* 分享預覽：網址一律用設定的正式網址（不信任請求的 Host） */}
+        <meta property="og:site_name" content="PinTT" />
+        <meta property="og:title" content={title.replace(/ · PinTT$/, "")} />
+        <meta property="og:type" content={meta?.type ?? "website"} />
+        <meta property="og:locale" content="zh_TW" />
+        <meta name="description" content={desc} />
+        <meta property="og:description" content={desc} />
+        {base && <meta property="og:url" content={base + (meta?.path ?? "/")} />}
+        {ogImage && <meta property="og:image" content={ogImage} />}
+        <meta name="twitter:card" content={meta?.image ? "summary_large_image" : "summary"} />
+        <meta name="theme-color" content="#d70000" />
       </Head>
       <a href="#content" className="sr-only">跳到主要內容</a>
       <div className="notice-bar" role="note">
@@ -73,6 +94,7 @@ export default function Layout({
           <span className="nb-hide">本站公開頁面只收錄 30 天內的 PTT 熱門文章</span>
           <span>ID 經過匿名處理，文章與推文著作權屬原作者，可<Link href="/request" rel="nofollow">申請刪除或遮蔽</Link></span>
         </div>
+        <button type="button" className="nb-close" aria-label="關閉這則說明" title="關閉（之後不再顯示，完整說明在「關於」頁）" onClick={closeNotice}>×</button>
       </div>
       {ticker && ticker.length > 0 && (
         <div className="ticker" aria-label="動態看板">

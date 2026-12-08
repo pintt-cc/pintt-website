@@ -5,6 +5,7 @@ import { can, useMe } from "@/lib/me";
 import { Item, SettingsTable } from "@/components/SettingsTable";
 
 const NOTIFY_CATEGORY = "通知";
+const ALERT_CATEGORY = "異常偵測";
 
 const ALERT_LABEL: Record<string, string> = {
   crawler_stale: "爬蟲停擺",
@@ -33,6 +34,7 @@ export default function Ops() {
   const [st, setSt] = useState<any>(null);
   const [notes, setNotes] = useState<any>(null);
   const [notifySettings, setNotifySettings] = useState<Item[]>([]);
+  const [alertSettings, setAlertSettings] = useState<Item[]>([]);
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
   const [logSvc, setLogSvc] = useState("");
@@ -46,7 +48,10 @@ export default function Ops() {
     get("/ops/notifications?limit=50").then(setNotes).catch(() => {});
   }, []);
   const loadSettings = useCallback(() => {
-    get("/settings").then((r) => setNotifySettings(r.items.filter((i: Item) => i.category === NOTIFY_CATEGORY))).catch(() => {});
+    get("/settings").then((r) => {
+      setNotifySettings(r.items.filter((i: Item) => i.category === NOTIFY_CATEGORY));
+      setAlertSettings(r.items.filter((i: Item) => i.category === ALERT_CATEGORY));
+    }).catch(() => {});
   }, []);
   useEffect(() => { loadSettings(); }, [loadSettings]);
   useEffect(() => {
@@ -101,7 +106,12 @@ export default function Ops() {
           </tbody>
         </table>
       )}
-      <p className="muted small">門檻在 <Link href="/settings/">網站設定</Link> 的「異常偵測」。</p>
+      {alertSettings.length > 0 && (
+        <details>
+          <summary>異常偵測的門檻</summary>
+          <SettingsTable items={alertSettings} editable={superAdmin} reload={loadSettings} />
+        </details>
+      )}
 
       <h3>主機</h3>
       {!h ? <p className="muted">{st ? "取不到主機狀態" : "載入中…"}</p> : (
@@ -174,7 +184,7 @@ export default function Ops() {
       )}
 
       <h3>儲存與金鑰</h3>
-      <p className="muted small">圖片存放位置、Cloudflare R2、資料庫備份、Resend／Turnstile 金鑰，在 <Link href="/storage/">儲存與備份</Link>。</p>
+      <p className="muted small">圖片存放位置、Cloudflare R2、資料庫備份、異地備份在 <Link href="/storage/">儲存與備份</Link>；Turnstile、Resend、客服信箱的金鑰在 <Link href="/settings/">網站設定</Link> 各自的分類裡。</p>
 
       <h3>ntfy 通知</h3>
       <div className="row wrap">

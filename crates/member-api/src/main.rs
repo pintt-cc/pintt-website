@@ -18,6 +18,7 @@ mod totp;
 mod auth;
 mod bookmarks;
 mod external;
+mod images;
 mod reading;
 mod requests;
 
@@ -40,6 +41,9 @@ pub struct Config {
     pub cookie_secure: bool,
     pub trust_proxy: bool,
     pub allowed_origins: Vec<String>,
+    /// 本機圖片目錄與冷備份取回的快取（都唯讀掛載）
+    pub image_dir: std::path::PathBuf,
+    pub cache_dir: std::path::PathBuf,
 }
 
 #[derive(Clone)]
@@ -117,6 +121,8 @@ async fn main() -> Result<()> {
             cookie_secure: secure,
             trust_proxy: env("TRUST_PROXY", Some("false"))? == "true",
             allowed_origins: env("ALLOWED_ORIGIN", Some(""))?.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            image_dir: env("IMAGE_DIR", Some("/data/images"))?.into(),
+            cache_dir: env("IMAGE_CACHE_DIR", Some("/data/image-cache"))?.into(),
         }),
         // 同一把會員金鑰衍生出三把不同用途的金鑰
         hash_key: Arc::new(derive(&key_hex, "pintt-member-hash")),
@@ -177,7 +183,9 @@ async fn main() -> Result<()> {
         .route("/bookmarks/{id}", put(bookmarks::add).delete(bookmarks::remove))
         .route("/boards", get(reading::boards))
         .route("/b/{board}", get(reading::board))
-        .route("/a/{board}/{pid}", get(reading::article));
+        .route("/a/{board}/{pid}", get(reading::article))
+        .route("/a/{board}/{pid}/images", get(images::article_images))
+        .route("/img/{id}", get(images::image));
     let app = Router::new()
         .nest("/api/m", api)
         .route("/healthz", get(|| async { Json(serde_json::json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })) }))

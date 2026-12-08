@@ -9,9 +9,10 @@ import Logo from "@/components/Logo";
 import { mergePushes } from "@/lib/pushes";
 import Layout from "@/components/Layout";
 import Status from "@/components/Status";
+import { BackupContext } from "@/components/BackupImage";
 import { api, bbsFromCookie } from "@/lib/api";
-import { m } from "@/lib/member";
-import { articleHref, fmtTime, num, titleOf } from "@/lib/format";
+import { m, MemberError } from "@/lib/member";
+import { articleHref, directImage, fmtTime, num, titleOf } from "@/lib/format";
 import type { ArticleData, Push } from "@/lib/types";
 
 type Props =
@@ -68,20 +69,41 @@ export default function ArticlePage(p: Props) {
   // 公開站沒有的文章（例如未滿 3 天、已刪除、不是爆文）：登入的會員依權限向會員 API 取
   const [memberData, setMemberData] = useState<ArticleData | null>(null);
   const [memberTried, setMemberTried] = useState(false);
+  // 會員 API 看不到時的原因：未登入 → 請註冊登入；登入但沒權限 → 說明原因（例如發文滿 3 天後才能看）
+  const [locked, setLocked] = useState<{ kind: "unlock" } | { kind: "locked"; message: string; availableAt: string | null } | null>(null);
   const notFound = !p.ok && (p.kind === "notfound" || p.kind === "expired") && !!p.board && !!p.pid;
   useEffect(() => {
     if (!notFound || p.ok) return;
     m<ArticleData>("GET", `/a/${encodeURIComponent(p.board!)}/${encodeURIComponent(p.pid!)}`)
       .then(setMemberData)
-      .catch(() => {})
+      .catch((e) => {
+        if (!(e instanceof MemberError)) return;
+        if (e.status === 401) setLocked({ kind: "unlock" });
+        else if (e.status === 403 && e.data?.error === "locked") setLocked({ kind: "locked", message: e.message, availableAt: e.data.available_at ?? null });
+      })
       .finally(() => setMemberTried(true));
   }, [notFound, p]);
   const d = p.ok ? p.data : memberData;
+  // 有「看備份圖片」權限的會員：取得這篇的原圖網址 → 備份圖片 ID（原圖失效時改顯示備份）
+  const [backups, setBackups] = useState<Map<string, string> | null>(null);
+  const artKey = d ? `${d.article.board}/${d.article.ptt_id}` : "";
+  useEffect(() => {
+    if (!artKey) return;
+    let stop = false;
+    m<{ perms: Record<string, boolean> }>("GET", "/me")
+      .then((me) => (me.perms?.images ? m<{ items: { url: string; id: string }[] }>("GET", `/a/${artKey}/images`) : null))
+      .then((r) => { if (!stop && r) setBackups(new Map(r.items.map((x) => [x.url, x.id]))); })
+      .catch(() => {});
+    return () => { stop = true; };
+  }, [artKey]);
   const hist = useMemo(() => (d ? histogram(new Date(d.article.posted_ts), d.pushes) : null), [d]);
   if (notFound && !memberTried && !memberData) return <Status kind="loading" bbs={p.bbs} />;
+  if (!d && locked?.kind === "unlock") return <Status kind="unlock" bbs={p.bbs} />;
+  if (!d && locked?.kind === "locked") return <Status kind="locked" bbs={p.bbs} message={locked.message} availableAt={locked.availableAt} />;
   if (!d) return <Status kind={p.ok ? "error" : p.kind} bbs={p.bbs} message={p.ok ? undefined : p.message} endsAt={p.ok ? undefined : p.endsAt} />;
   const a = d.article;
-  const images = new Set(d.images);
+  // 會員檢視（公開站沒有的文章）沒有公開的圖片清單：用有備份的圖（先試原圖，失敗再看備份）
+  const images = new Set(d.images.length > 0 ? d.images : [...(backups?.keys() ?? [])]);
   const list = mergePushes(d.pushes)
     .map((x) => ({ ...x, op: !x.masked && !!x.op }))
     .filter((x) => filter === "all" || (filter === "op" ? x.op : x.tag === filter));
@@ -99,7 +121,15 @@ export default function ArticlePage(p: Props) {
   const fmtDur = (m: number) => (m < 60 ? `${m} 分鐘` : m < 1440 ? `${Math.round(m / 60)} 小時` : `${Math.round(m / 1440)} 天`);
 
   return (
-    <Layout title={`${titleOf(a.title)} · ${a.board_title} · PinTT`} bbs={p.bbs} site={d.site} activeBoard={a.board} boards={d.boards} ticker={d.ticker}>
+    <BackupContext.Provider value={backups}>
+    <Layout title={`${titleOf(a.title)} · ${a.board_title} · PinTT`} bbs={p.bbs} site={d.site} activeBoard={a.board} boards={d.boards} ticker={d.ticker}
+            meta={{
+              type: "article",
+              path: articleHref(a.board, a.ptt_id),
+              // 分享預覽：看板、推噓數、內文開頭（不含網址）；有圖就用第一張圖
+              description: `${a.board_title}板・推 ${a.up}・噓 ${a.down}｜${(a.body ?? "").replace(/https?:\/\/\S+/g, "").replace(/\s+/g, " ").trim().slice(0, 120)}`,
+              image: d.images.map((u) => directImage(u)).find((u): u is string => !!u && u.startsWith("https://")),
+            }}>
       <div className="wrap layout">
         <main className="main">
           <nav className="meta" aria-label="麵包屑"><Link href="/">熱門</Link><span aria-hidden="true">›</span><Link href={`/b/${a.board}`}>{a.board_title} {a.board}</Link></nav>
@@ -108,7 +138,6 @@ export default function ArticlePage(p: Props) {
               <div className="meta">
                 <span className="chip">{a.board_title}</span>
                 {a.hot_at ? <span className="chip" style={{ background: "var(--hot-bg)", color: "var(--hot)" }}>爆 {a.net}</span> : <span className="chip">推文 {a.net}</span>}
-                {memberData && <span className="chip">會員限定</span>}
                 <span>{a.author} · {fmtTime(a.posted_ts)}</span>
                 <Bookmark id={a.id} className="push-right" />
               </div>
@@ -241,5 +270,6 @@ export default function ArticlePage(p: Props) {
         </aside>
       </div>
     </Layout>
+    </BackupContext.Provider>
   );
 }

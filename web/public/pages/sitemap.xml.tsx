@@ -22,7 +22,7 @@ export const getServerSideProps: GetServerSideProps = async ({ req, res }) => {
     `<url><loc>${base}/</loc><changefreq>hourly</changefreq></url>`,
     `<url><loc>${base}/about</loc></url>`,
     ...r.data.boards.map((b) => `<url><loc>${esc(`${base}/b/${encodeURIComponent(b)}`)}</loc><changefreq>hourly</changefreq></url>`),
-    ...r.data.articles.map((a) => `<url><loc>${esc(`${base}/a/${encodeURIComponent(a.board)}/${encodeURIComponent(a.ptt_id)}`)}</loc><lastmod>${a.lastmod}</lastmod></url>`),
+    ...r.data.articles.map((a) => `<url><loc>${esc(`${base}/a/${encodeURIComponent(a.board)}/${encodeURIComponent(a.ptt_id)}`)}</loc><lastmod>${esc(a.lastmod.replace(/\.\d+(?=Z|[+-]\d)/, ""))}</lastmod></url>`),
   ];
   res.setHeader("Content-Type", "application/xml; charset=utf-8");
   res.setHeader("Cache-Control", "public, max-age=1800");

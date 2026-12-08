@@ -178,3 +178,9 @@ table.pushes tr.gone td:last-child, table.pushes tr.gone td:nth-last-child(2) { 
 .mail-reply { border-left: 3px solid var(--line); padding-left: 10px; margin: 8px 0; }
 .mail-compose { width: 100%; font: inherit; }
 @media (max-width: 900px) { .mailbox { grid-template-columns: 1fr; } }
+
+/* 網站設定：分類目錄 */
+.toc { display: flex; flex-wrap: wrap; gap: 6px 10px; margin: 8px 0 4px; font-size: 0.9em; }
+.toc a { padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; text-decoration: none; }
+section[id^="cat-"] { scroll-margin-top: 12px; }
+section[id^="cat-"] .secrets { margin-bottom: 8px; }

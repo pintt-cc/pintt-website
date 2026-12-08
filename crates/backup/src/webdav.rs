@@ -73,12 +73,23 @@ impl WebDav {
     }
 
     fn send(&self, method: &str, segs: &[String], body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
-        let req = ureq::http::Request::builder()
+        self.send_with(method, segs, body, None)
+    }
+
+    fn send_with(&self, method: &str, segs: &[String], body: Vec<u8>, range: Option<(u64, u64)>) -> Result<(u16, Vec<u8>)> {
+        let extra: Vec<(&str, String)> = range.map(|(start, len)| ("range", format!("bytes={}-{}", start, start + len - 1))).into_iter().collect();
+        self.send_headers(method, segs, body, &extra)
+    }
+
+    fn send_headers(&self, method: &str, segs: &[String], body: Vec<u8>, extra: &[(&str, String)]) -> Result<(u16, Vec<u8>)> {
+        let mut b = ureq::http::Request::builder()
             .method(method)
             .uri(self.url(segs).as_str())
-            .header("authorization", &self.auth)
-            .body(body)
-            .map_err(|e| anyhow!("建立請求失敗：{e}"))?;
+            .header("authorization", &self.auth);
+        for (k, v) in extra {
+            b = b.header(*k, v);
+        }
+        let req = b.body(body).map_err(|e| anyhow!("建立請求失敗：{e}"))?;
         let mut res = self.agent.run(req).map_err(|e| anyhow!("連線失敗：{e}"))?;
         let status = res.status().as_u16();
         let mut buf = Vec::new();
@@ -130,6 +141,35 @@ impl WebDav {
         match self.send("GET", &segs, Vec::new())? {
             (200, b) => Ok(b),
             (s, _) => Err(Self::fail("下載", &segs, s)),
+        }
+    }
+
+    /// 讀檔案的一段（HTTP Range）。伺服器不支援 Range、回整個檔案時，從裡面切出需要的部分。
+    pub fn get_range(&self, rel: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        anyhow::ensure!(len > 0 && len <= MAX_GET, "讀取長度不合理");
+        let segs = self.full(rel)?;
+        match self.send_with("GET", &segs, Vec::new(), Some((offset, len)))? {
+            (206, b) if b.len() as u64 == len => Ok(b),
+            (200, b) => {
+                let (a, z) = (offset as usize, (offset + len) as usize);
+                anyhow::ensure!(z <= b.len(), "檔案比預期短");
+                Ok(b[a..z].to_vec())
+            }
+            (206, b) => bail!("回傳的長度不對（{}，預期 {len}）", b.len()),
+            (s, _) => Err(Self::fail("下載", &segs, s)),
+        }
+    }
+
+    /// 搬移（改名）檔案，目的地的上層資料夾會先建立；不覆蓋已存在的檔案。
+    /// 來源不存在但目的地已經有了（上次搬完還沒記錄就中斷）也算成功。
+    pub fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        let (src, dst) = (self.full(from)?, self.full(to)?);
+        self.mkdirs(&dst[..dst.len() - 1])?;
+        let dest = self.url(&dst).to_string();
+        match self.send_headers("MOVE", &src, Vec::new(), &[("destination", dest), ("overwrite", "F".into())])?.0 {
+            200..=299 => Ok(()),
+            404 if matches!(self.send("HEAD", &dst, Vec::new())?.0, 200..=299) => Ok(()),
+            s => Err(Self::fail("搬移", &src, s)),
         }
     }
 

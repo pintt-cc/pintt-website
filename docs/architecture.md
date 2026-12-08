@@ -81,6 +81,7 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 - 任何服務呼叫 `pintt_common::notify::enqueue(...)` 寫進 `ops.notifications`；notifier 每 15 秒送出。
 - **`source` 只能是 `event`、`alert`、`test`**（資料表 CHECK 限制）。`kind` 格式是 `^[a-z0-9_.]{1,64}$`，
   習慣上寫成 `event.xxx`／`alert.xxx`。寫錯 source 會讓整個 INSERT 失敗，曾經因此漏掉客服信與備份失敗的通知。
+- ntfy 會把 tags 裡的表情符號代碼顯示在標題前；notifier 送出時會拿掉標題開頭的表情符號，避免重複兩次。
 - 異常偵測（爬蟲停擺、磁碟、登入失敗暴增…）在 notifier：開始時通知一次、持續時依設定間隔提醒、恢復時再通知。
 
 ## 爬蟲（crawler）
@@ -97,7 +98,9 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
    `crawler.publish_after_hours`（預設 72）是「定案」：在這之前作者刪文會從公開頁移除，之後就保留。
 5. **修改與刪除**：內容變了存新版本（`article_versions`）與快照；文章消失時到看板列表找原本位置判斷原因
    （作者自刪、板主刪除、過期、原因不明，見 `deletion.rs`）。
-6. 對 PTT 的請求間隔最少 1 秒（程式底線），User-Agent 是 `pintt-mirror/0.1 (+https://pintt.cc)`，**不偽裝瀏覽器**。
+6. **看板中文名**：常見看板用固定對照表（`common/src/board_names.rs`）；其他看板由爬蟲每週讀一次 PTT 分類看板（`/cls/`）
+   取得中文簡稱（`board_dir.rs`，存在 `archive.board_directory`）。對照表優先，因為板主會把簡稱改成玩笑字。
+7. 對 PTT 的請求間隔最少 1 秒（程式底線），User-Agent 是 `pintt-mirror/0.1 (+https://pintt.cc)`，**不偽裝瀏覽器**。
 
 ## 圖片（imager）
 
@@ -106,7 +109,15 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 - 以內容雜湊存放（本機 volume 或 S3 相容儲存），近似重複的圖會合併。
 - 某些圖床從正式機連不上時，可以設定 `imager.catch.*` 改由另一台機器的 [pintt-catch](https://github.com/pintt-cc/pintt-catch) 代抓。
 - 被限流（HTTP 429）時，依「直連／代抓」分開冷卻，冷卻時間指數增加。
-- 公開頁的圖片是**直接連原始圖床**；備份的圖片只給後台與有權限的會員看。
+- 公開頁的圖片是**直接連原始圖床**；備份的圖片只給有「看備份圖片」權限的會員，在原圖載入失敗時顯示。
+- **冷備份**（backup 服務的 `packs.rs`）：圖片逐張加密（backup_key），約 48 MB 打成一包上傳到 WebDAV（例如 Koofr），
+  不會在雲端硬碟留下上百萬個小檔；包放在 `images/packs/<年>/<月>/`，每個資料夾最多幾百個檔。早期逐張上傳的單檔會在重新打包後自動刪除。
+  打包順序依圖片所屬文章的發文時間，同一篇文章的圖盡量在同一包，還原一篇文章通常只需要讀一包。`ops.offsite_images` 記錄每張在哪一包、哪個位置，取回時用 HTTP Range 只下載那一段。
+  - `imager.local_keep_days` > 0 時，已打包、超過天數的圖由 imager 從本機／R2 刪掉，`archive.images.storage` 改成 `offsite`。
+  - 會員看只在冷備份的圖：member-api `/api/m/img/{id}` 排入 `ops.image_restores` 並回 202，前端顯示「正在從冷備份還原…」並每 10 秒再問；
+    backup 服務取回後放進 `image-cache` volume（member-api 唯讀），閒置 7 天後清掉。
+  - 圖片被刪除後，包裡那筆標上 `gone_at`，7 天後重寫那一包把它拿掉（和隱私權政策的「備份中最長約 14 天」一致）。
+  - 主機整台不見時：把 WebDAV 上的 `images/` 整個下載回來，`backup decrypt-images` 會解開 `.pack` 與舊的逐張 `.enc`，不需要資料庫。
 
 ## 公開站與會員
 
@@ -115,6 +126,8 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 - 會員功能直接由瀏覽器呼叫 `/api/m/*`（member-api）：註冊（Turnstile + Email 驗證）、登入（密碼 + TOTP）、收藏、閱讀。
 - **會員能看到什麼**（`member-api/src/reading.rs`）：公開期間內的爆文，或者（是爆文，或有「整個看板」權限）且符合該文章分類的權限
   （還在 PTT 上未滿／已滿 3 天、已刪除的各種原因）。每位會員的權限在後台個別調整，新會員用 `member.default.*`。
+- 會員看不到某篇時，member-api 回 403 並說明原因（例如「發文滿 3 天後才能檢視」與預計時間），不回標題與內文；
+  未登入只顯示「請註冊並登入以解鎖更多文章」，不說文章存不存在。
 - 會員閱讀每人每分鐘 120 次上限；公開 API 每 IP 每分鐘 `site.rate_limit_per_min` 次。
 - `site.indexable` 關閉時：robots.txt 全擋、sitemap 404、頁面加 noindex。內網預覽（:9444）永遠 noindex。
 
@@ -135,5 +148,5 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 ## 備份
 
 - 每天 `backup.hour`（台灣時間）用 pg_dump 備份，邊讀邊切成 32 MB 一段，每段用 `backup_key` 加密，存本機或 R2。
-- 異地備份（`offsite.*`，WebDAV，例如 Koofr）：每份備份完成後再複製一份；圖片在背景逐張加密上傳，檔名是 HMAC 雜湊。
+- 異地備份（`offsite.*`，WebDAV，例如 Koofr）：每份備份完成後再複製一份；圖片在背景逐張加密、打包上傳（`images/packs/<年>/<月>/…pack`），包內每筆的名稱是 HMAC 雜湊。資料庫備份放 `db/<名稱>/`，只留最近幾份，不需要分層。
 - 還原方式見 [deploy.md](deploy.md)；主機整台不見時，只要 `backup_key` 就能從異地檔案還原，不需要資料庫。

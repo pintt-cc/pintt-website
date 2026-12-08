@@ -49,17 +49,31 @@ async fn ntfy_token(ctx: &Ctx) -> Result<Option<String>> {
     }
 }
 
+/// ntfy 會把 tags 裡的表情符號代碼（例如 email、warning）顯示成表情符號放在標題前面；
+/// 標題本身又以表情符號開頭時會重複出現兩次，所以有 tags 時拿掉標題開頭的表情符號。
+fn title_for_ntfy(title: &str, has_tags: bool) -> String {
+    if !has_tags {
+        return title.to_string();
+    }
+    let emoji = |c: char| {
+        matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2300..=0x23FF | 0x2B00..=0x2BFF | 0xFE0F | 0x200D | 0x20E3)
+    };
+    let t = title.trim_start_matches(|c: char| emoji(c) || c == ' ');
+    if t.is_empty() { title.to_string() } else { t.to_string() }
+}
+
 async fn send_one(ctx: &Ctx, s: &Settings, token: Option<&str>, row: &sqlx::postgres::PgRow) -> Result<()> {
     let base = s.text("notify.ntfy.url").trim_end_matches('/');
     if !base.starts_with("https://") {
         bail!("ntfy 伺服器網址必須是 https://");
     }
+    let tags = row.get::<Vec<String>, _>("tags");
     let body = serde_json::json!({
         "topic": s.text("notify.ntfy.topic"),
-        "title": row.get::<String, _>("title"),
+        "title": title_for_ntfy(&row.get::<String, _>("title"), !tags.is_empty()),
         "message": row.get::<String, _>("message"),
         "priority": row.get::<i16, _>("priority"),
-        "tags": row.get::<Vec<String>, _>("tags"),
+        "tags": tags,
     });
     let mut req = ctx.http.post(base).header("Content-Type", "application/json").body(serde_json::to_vec(&body)?);
     if let Some(t) = token {
@@ -360,4 +374,15 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn strips_leading_emoji_when_tagged() {
+        assert_eq!(super::title_for_ntfy("📧 客服信箱有新信", true), "客服信箱有新信");
+        assert_eq!(super::title_for_ntfy("⚠️ 爬蟲停擺", true), "爬蟲停擺");
+        assert_eq!(super::title_for_ntfy("📧 客服信箱有新信", false), "📧 客服信箱有新信");
+        assert_eq!(super::title_for_ntfy("【測試】通知", true), "【測試】通知");
+    }
 }

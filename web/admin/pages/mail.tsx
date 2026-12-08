@@ -54,7 +54,7 @@ export default function Mail() {
   return (
     <div>
       <h2>信箱 {list && <span className="muted small">{list.address}{list.unread > 0 && ` · ${list.unread} 封未讀`}</span>}</h2>
-      {list && !list.enabled && <div className="notice">客服信箱還沒啟用：到「網站設定」的「信箱」打開 <code>mail.enabled</code>，並在「服務金鑰」輸入客服信箱密碼（Lark 應用程式密碼）。</div>}
+      {list && !list.enabled && <div className="notice">客服信箱還沒啟用：到「網站設定」的「客服信箱」輸入信箱的應用程式密碼（例如 Lark），再打開 <code>mail.enabled</code>。</div>}
       {err && <p className="error">{err}</p>}
       {ok && <p className="ok">{ok}</p>}
       <div className="mailbox">

@@ -4,6 +4,7 @@
 import { Fragment, useState, type ReactElement } from "react";
 import { openLightbox, type LbImage } from "./Lightbox";
 import { imageCandidates, youtubeId } from "@/lib/format";
+import BackupImage, { useBackupId } from "./BackupImage";
 
 const URL_RE = /(https?:\/\/[^\s<>"'）】]+)/g;
 
@@ -12,7 +13,9 @@ const loaded = new Map<string, string>();
 
 function Thumb({ url, srcs, gallery }: { url: string; srcs: string[]; gallery: LbImage[] }) {
   const [i, setI] = useState(0);
-  if (i >= srcs.length) return null;
+  const backup = useBackupId(url);
+  // 原圖都載入失敗：有權限的會員改看本站備份
+  if (i >= srcs.length) return backup ? <span className="p-img"><BackupImage id={backup} small /></span> : null;
   const open = () => {
     const g = gallery.map((x) => ({ ...x, src: loaded.get(x.href) ?? x.src }));
     openLightbox(g, Math.max(0, g.findIndex((x) => x.href === url)));

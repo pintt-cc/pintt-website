@@ -6,7 +6,8 @@
 //!   記憶體用量固定，不受資料庫大小影響。
 //! - 每個存放位置只保留最近 N 份，舊的刪除。
 //! - 異地備份（網站設定 offsite.*，WebDAV，例如 Koofr）：備份完成後把加密的分段複製一份過去；
-//!   另外在背景把備份圖片逐張加密上傳（檔名是 HMAC 過的雜湊），圖片被刪除時異地那份也刪除。
+//!   另外在背景把備份圖片逐張加密、約 48 MB 打成一包上傳（見 packs.rs），圖片被刪除時 7 天內從包裡拿掉；
+//!   有權限的會員要看只在異地的圖時，從包裡取回一張放進快取（ops.image_restores）。
 //! - 還原：`pintt-backup decrypt <名稱>` 把解密後的 pg_dump 檔輸出到 stdout（會驗證雜湊），
 //!   再交給 pg_restore。backup_key 一定要另外離線保存，主機壞掉時才解得開。
 //!   主機整台不見時：從 WebDAV 把檔案下載回來，用 `decrypt-dir`、`decrypt-images` 解開，不需要資料庫。
@@ -30,6 +31,7 @@ mod store {
 #[path = "../../imager/src/s3.rs"]
 #[allow(dead_code)]
 mod s3;
+mod packs;
 mod webdav;
 
 use anyhow::{bail, Context, Result};
@@ -163,6 +165,8 @@ struct Ctx {
     name_key: [u8; 32],
     /// 本機圖片目錄（唯讀掛載），異地備份讀 storage = local 的圖
     images_dir: PathBuf,
+    /// 從冷備份取回的圖片放這裡（member-api 唯讀掛載）
+    cache_dir: PathBuf,
     /// 目前的 WebDAV 連線（設定或金鑰變了才重建；保留已建立資料夾的快取）
     dav: tokio::sync::Mutex<Option<(String, Arc<WebDav>)>>,
 }
@@ -409,9 +413,6 @@ async fn offsite_failed(ctx: &Ctx, id: i64, name: &str, e: anyhow::Error) -> Res
 
 // ---------- 異地備份：圖片 ----------
 
-/// 每批處理幾張
-const IMG_BATCH: i64 = 50;
-
 fn derive_name_key(backup_key_file: &str) -> Result<[u8; 32]> {
     let raw = std::fs::read_to_string(backup_key_file).with_context(|| format!("無法讀取 {backup_key_file}"))?;
     let mut h = Sha256::new();
@@ -461,80 +462,6 @@ fn safe_rel(key: &str) -> Result<&Path> {
     Ok(p)
 }
 
-/// 處理一批：先刪掉異地多出來的（圖片已被刪除），再上傳還沒備份的。回傳（上傳, 刪除, 是否還有剩）
-async fn sync_images(ctx: &Ctx, d: &Arc<WebDav>, skip: &mut HashSet<String>) -> Result<(u64, u64, bool)> {
-    let gone: Vec<(String, String)> = sqlx::query(
-        r"SELECT o.storage_key, o.remote FROM ops.offsite_images o
-           WHERE NOT EXISTS (SELECT 1 FROM archive.images i WHERE i.storage_key = o.storage_key) LIMIT 500",
-    )
-    .fetch_all(&ctx.pool)
-    .await?
-    .into_iter()
-    .map(|r| (r.get(0), r.get(1)))
-    .collect();
-    let mut deleted = 0;
-    for (key, remote) in &gone {
-        let (d2, rel) = (d.clone(), image_rel(remote));
-        tokio::task::spawn_blocking(move || d2.delete(&rel)).await??;
-        sqlx::query("DELETE FROM ops.offsite_images WHERE storage_key = $1").bind(key).execute(&ctx.pool).await?;
-        deleted += 1;
-    }
-
-    let todo: Vec<(String, String)> = sqlx::query(
-        r"SELECT storage, storage_key FROM archive.images i
-           WHERE NOT EXISTS (SELECT 1 FROM ops.offsite_images o WHERE o.storage_key = i.storage_key)
-             AND NOT (storage_key = ANY($2))
-           ORDER BY created_at LIMIT $1",
-    )
-    .bind(IMG_BATCH)
-    .bind(skip.iter().cloned().collect::<Vec<_>>())
-    .fetch_all(&ctx.pool)
-    .await?
-    .into_iter()
-    .map(|r| (r.get(0), r.get(1)))
-    .collect();
-    let mut r2c: Option<Arc<S3Store>> = None;
-    let mut uploaded = 0;
-    for (storage, key) in &todo {
-        // 讀不到的圖（剛好被刪掉、檔案遺失）記下來跳過，不卡住整個佇列；重新啟動後會再試
-        let bytes = match storage.as_str() {
-            "local" => match safe_rel(key) {
-                Ok(rel) => tokio::fs::read(ctx.images_dir.join(rel)).await.map_err(anyhow::Error::from),
-                Err(e) => Err(e),
-            },
-            "r2" => {
-                if r2c.is_none() {
-                    r2c = Some(r2(ctx).await?);
-                }
-                let (s, k) = (r2c.clone().expect("剛建立"), key.clone());
-                tokio::task::spawn_blocking(move || s.get(&k)).await?
-            }
-            other => Err(anyhow::anyhow!("不認得的儲存位置 {other}")),
-        };
-        let bytes = match bytes {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(key, error = %e, "讀不到圖片，略過異地備份");
-                skip.insert(key.clone());
-                continue;
-            }
-        };
-        let remote = remote_name(&ctx.name_key, key);
-        let sealed = seal_image(&ctx.cipher, &remote, key, &bytes)?;
-        let size = sealed.len() as i32;
-        let (d2, rel) = (d.clone(), image_rel(&remote));
-        tokio::task::spawn_blocking(move || d2.put(&rel, sealed)).await??;
-        sqlx::query("INSERT INTO ops.offsite_images (storage_key, remote, bytes) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
-            .bind(key)
-            .bind(&remote)
-            .bind(size)
-            .execute(&ctx.pool)
-            .await?;
-        uploaded += 1;
-    }
-    Ok((uploaded, deleted, todo.len() as i64 == IMG_BATCH || gone.len() == 500))
-}
-
 async fn offsite_status(ctx: &Ctx, ok: bool, detail: serde_json::Value, tested: bool) -> Result<()> {
     let sql = if tested {
         "UPDATE ops.status SET ok = $1, detail = $2, checked_at = now() WHERE component = 'offsite'"
@@ -580,16 +507,20 @@ async fn offsite_loop(ctx: Arc<Ctx>) {
         if s.bool("offsite.enabled") && s.bool("offsite.images") && tokio::time::Instant::now() >= next {
             let res = async {
                 let d = offsite(&ctx).await?;
-                sync_images(&ctx, &d, &mut skip).await
+                packs::relocate_flat_packs(&ctx, &d).await?;
+                let del = packs::mark_gone(&ctx, &d).await?;
+                let compacted = packs::compact_one(&ctx, &d).await?;
+                let (up, more) = packs::pack_images(&ctx, &d, &mut skip).await?;
+                anyhow::Ok((up, del, more || compacted))
             }
             .await;
             match res {
                 Ok((up, del, more)) => {
                     if up + del > 0 {
-                        info!(uploaded = up, deleted = del, "異地備份圖片");
+                        info!(packed = up, gone = del, "異地備份圖片");
                     }
                     if up + del > 0 || !healthy {
-                        let msg = if more { "圖片同步中…" } else { "圖片已全部同步" };
+                        let msg = if more { "圖片打包上傳中…" } else { "圖片已全部備份（未滿一包的會在 6 小時內上傳）" };
                         if let Err(e) = offsite_status(&ctx, true, serde_json::json!({ "message": msg }), false).await {
                             warn!(error = %e, "更新異地備份狀態失敗");
                         }
@@ -614,6 +545,27 @@ async fn offsite_loop(ctx: Arc<Ctx>) {
     }
 }
 
+/// 背景工作：處理「從冷備份取回圖片」的要求，並清掉閒置太久的快取
+async fn restore_loop(ctx: Arc<Ctx>) {
+    let mut last_clean = tokio::time::Instant::now() - std::time::Duration::from_secs(3600);
+    loop {
+        match packs::restore_batch(&ctx).await {
+            Ok(n) if n > 0 => continue,
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "取回備份圖片失敗"),
+        }
+        if last_clean.elapsed() > std::time::Duration::from_secs(3600) {
+            last_clean = tokio::time::Instant::now();
+            match packs::clean_cache(&ctx).await {
+                Ok(n) if n > 0 => info!(n, "已清掉閒置的取回快取"),
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "清快取失敗"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
 /// 還原用：把從 WebDAV 下載回來的 images/ 資料夾解密，依原本的儲存鍵放到 dst（之後可放回圖片 volume 或上傳 R2）
 fn decrypt_images(cipher: &Cipher, src: &Path, dst: &Path) -> Result<()> {
     let (mut ok, mut bad) = (0u64, 0u64);
@@ -623,6 +575,16 @@ fn decrypt_images(cipher: &Cipher, src: &Path, dst: &Path) -> Result<()> {
             let p = e?.path();
             if p.is_dir() {
                 stack.push(p);
+                continue;
+            }
+            if p.extension().is_some_and(|e| e == "pack") {
+                let (a, b) = std::fs::read(&p).map_err(anyhow::Error::from).and_then(|buf| packs::decrypt_pack_file(cipher, &buf, dst))
+                    .unwrap_or_else(|e| {
+                        eprintln!("{}：{e:#}", p.display());
+                        (0, 1)
+                    });
+                ok += a;
+                bad += b;
                 continue;
             }
             let Some(remote) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".enc")) else { continue };
@@ -645,6 +607,27 @@ fn decrypt_images(cipher: &Cipher, src: &Path, dst: &Path) -> Result<()> {
     if bad > 0 {
         bail!("有 {bad} 張解不開");
     }
+    Ok(())
+}
+
+/// 改用其他存放位置後，把 R2 上所有資料庫備份（backups/ 底下）刪掉，紀錄標成已刪除。圖片不受影響。
+async fn delete_r2_backups(ctx: &Ctx) -> Result<()> {
+    let s = r2(ctx).await?;
+    let keys = {
+        let s = s.clone();
+        tokio::task::spawn_blocking(move || s.list(&format!("{PREFIX}/"), 100_000)).await??
+    };
+    eprintln!("R2 上 {PREFIX}/ 底下有 {} 個檔案，刪除中…", keys.len());
+    let n = keys.len();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for k in keys {
+            s.delete(&k)?;
+        }
+        Ok(())
+    })
+    .await??;
+    let r = sqlx::query("UPDATE ops.backups SET deleted_at = now() WHERE target = 'r2' AND deleted_at IS NULL").execute(&ctx.pool).await?;
+    eprintln!("完成：刪除 {n} 個檔案，{} 筆備份紀錄標成已刪除", r.rows_affected());
     Ok(())
 }
 
@@ -768,8 +751,8 @@ async fn main() -> Result<()> {
         .username(&db_user)
         .password(pw.trim())
         .application_name("pintt-backup");
-    // 每日備份、異地圖片同步、設定監看各用一條連線（角色上限 3）
-    let pool = PgPoolOptions::new().max_connections(3).connect_with(opts).await?;
+    // 每日備份、異地圖片同步、取回、設定監看各用一條連線（角色上限 6）
+    let pool = PgPoolOptions::new().max_connections(4).connect_with(opts).await?;
     let backup_key_file = env("BACKUP_KEY_FILE", None)?;
     let ctx = Arc::new(Ctx {
         live: pintt_common::settings::Live::start(pool.clone()).await?,
@@ -783,6 +766,7 @@ async fn main() -> Result<()> {
         db_pw_file,
         name_key: derive_name_key(&backup_key_file)?,
         images_dir: PathBuf::from(env("IMAGE_DIR", Some("/data/images"))?),
+        cache_dir: PathBuf::from(env("IMAGE_CACHE_DIR", Some("/data/image-cache"))?),
         dav: tokio::sync::Mutex::new(None),
     });
 
@@ -798,10 +782,12 @@ async fn main() -> Result<()> {
             return decrypt(&ctx.cipher, &t, Some(name)).await;
         }
         Some("now") => return run_backup(&ctx, "manual").await,
-        Some(other) => bail!("不認得的指令 {other}（可用：decrypt、decrypt-dir、decrypt-images、now）"),
+        Some("delete-r2-backups") => return delete_r2_backups(&ctx).await,
+        Some(other) => bail!("不認得的指令 {other}（可用：decrypt、decrypt-dir、decrypt-images、now、delete-r2-backups）"),
         None => {}
     }
     tokio::spawn(offsite_loop(ctx.clone()));
+    tokio::spawn(restore_loop(ctx.clone()));
 
     if !Path::new(&ctx.local).exists() {
         warn!(dir = %ctx.local.display(), "本機備份目錄不存在");

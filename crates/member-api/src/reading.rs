@@ -9,6 +9,8 @@ use crate::auth::Member;
 use crate::error::{ApiError, ApiResult};
 use crate::AppState;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use pintt_common::settings::Settings;
@@ -275,7 +277,7 @@ pub async fn article(
     State(state): State<AppState>,
     m: Member,
     Path((board, pid)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     if !valid_board(&board) || !valid_ptt_id(&pid) {
         return Err(ApiError::NotFound);
     }
@@ -287,7 +289,7 @@ pub async fn article(
         .fetch_optional(&state.pool)
         .await?
     else {
-        return Err(ApiError::NotFound);
+        return locked(&state, &s, &p, &board, &pid).await;
     };
     let id: i64 = r.get("id");
     let raw_author = r.get::<Option<String>, _>("author").unwrap_or_default();
@@ -340,7 +342,49 @@ pub async fn article(
         "site": { "version": env!("CARGO_PKG_VERSION"), "source_url": s.text("site.source_url") },
         "article": article, "pushes": pushes, "images": [], "heat": [], "snapshots": 0, "related": [],
         "boards": [], "ticker": [], "member_view": true,
-    })))
+    }))
+    .into_response())
+}
+
+/// 會員看不到這篇時，說明原因（文章存在才說；不存在、已撤下就是 404）。
+/// 只回原因與何時可以看，不回標題、內文。
+async fn locked(state: &AppState, s: &Settings, p: &Perms, board: &str, pid: &str) -> ApiResult<Response> {
+    let Some(r) = sqlx::query("SELECT category, hot_at IS NOT NULL AS hot, posted_ts FROM mem.articles WHERE board = $1 AND ptt_id = $2")
+        .bind(board)
+        .bind(pid)
+        .fetch_optional(&state.pool)
+        .await?
+    else {
+        return Err(ApiError::NotFound);
+    };
+    let category: String = r.get("category");
+    let hot: bool = r.get("hot");
+    let posted: DateTime<Utc> = r.get("posted_ts");
+    let allowed = match category.as_str() {
+        "alive_new" => p.alive_new,
+        "alive_old" => p.alive_old,
+        "del_expired" => p.del_expired,
+        "del_self" => p.del_self,
+        "del_mod" => p.del_mod,
+        _ => p.del_unknown,
+    };
+    let hours = s.int("crawler.publish_after_hours");
+    let (reason, message, available_at) = if !hot && !p.board {
+        ("board", "這篇不是爆文；你的帳號目前沒有檢視整個看板的權限。".to_string(), None)
+    } else if category == "alive_new" && !allowed {
+        let days = if hours % 24 == 0 { format!("{} 天", hours / 24) } else { format!("{hours} 小時") };
+        ("too_new", format!("這篇文章在發文滿 {days}後才能檢視。"), Some(posted + Duration::hours(hours)))
+    } else if !allowed {
+        ("category", "這篇文章已在 PTT 上刪除；你的帳號目前沒有檢視這類文章的權限。".to_string(), None)
+    } else {
+        // 權限都有卻看不到（例如超過公開期間的條件組合）：當作找不到
+        return Err(ApiError::NotFound);
+    };
+    Ok((
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "locked", "reason": reason, "message": message, "available_at": available_at })),
+    )
+        .into_response())
 }
 
 #[cfg(test)]

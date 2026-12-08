@@ -87,7 +87,7 @@ scripts/setup-tunnel.sh         # （選用）對外公開：貼上 Cloudflare T
 - 後台：`https://<內網 IP>:9443`；公開站內網預覽：`https://<內網 IP>:9444`
 - **`secrets/backup_key` 請另外離線保存一份**：主機壞掉時沒有它就無法還原備份。
 - 第三方服務的金鑰都在後台輸入，加密存進資料庫，不寫在設定檔裡：
-  - 「網站設定」最上面的「服務金鑰」：Resend、Turnstile secret key、客服信箱密碼
+  - 「網站設定」裡各自的分類：「防機器人（Turnstile）」、「寄信（Resend）」、「客服信箱」（金鑰和同一個服務的設定放在一起）
   - 「儲存與備份」：R2、WebDAV（異地備份）
   - 「維運」：ntfy（token、伺服器、主題、通知事件）
 - 正式機不想編譯時，在另一台電腦建置後用 `scripts/ship.sh <ssh 目標>` 傳過去（見 docs/deploy.md）。

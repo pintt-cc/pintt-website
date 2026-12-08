@@ -187,8 +187,14 @@ services:
       TRUST_PROXY: "true"
       ALLOWED_ORIGIN: ${PUBLIC_ORIGINS:?請在 .env 設定 PUBLIC_ORIGINS（見 .env.example）}
       LISTEN: 0.0.0.0:8083
+      # 有權限的會員看備份圖片（都唯讀）
+      IMAGE_DIR: /data/images
+      IMAGE_CACHE_DIR: /data/image-cache
       RUST_LOG: info
     secrets: [db_member_pw, member_key, secrets_key]
+    volumes:
+      - images:/data/images:ro
+      - image-cache:/data/image-cache:ro
     mem_limit: 256m
     pids_limit: 64
     networks: [backend, egress]
@@ -228,11 +234,14 @@ services:
       BACKUP_DIR: /backups
       # 異地備份讀本機圖片用（唯讀）
       IMAGE_DIR: /data/images
+      # 從冷備份取回的圖片放這裡（member-api 唯讀讀取）
+      IMAGE_CACHE_DIR: /data/image-cache
       RUST_LOG: info
     secrets: [db_backup_pw, backup_key, secrets_key]
     volumes:
       - backups:/backups
       - images:/data/images:ro
+      - image-cache:/data/image-cache
     mem_limit: 512m
     pids_limit: 32
     networks: [backend, egress]
@@ -303,6 +312,7 @@ networks:
 volumes:
   dbdata: {}
   images: {}
+  image-cache: {}
   ops-sock: {}
   backups: {}
 

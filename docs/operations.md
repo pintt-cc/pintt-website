@@ -29,7 +29,7 @@
 | 搜尋引擎 | 後台 `site.indexable` | 打開後到 Google Search Console 提交 `https://<網域>/sitemap.xml` |
 | 網址 | 後台 `member.base_url` | 驗證信連結、robots／sitemap 用；不從請求的 Host 標頭取 |
 | 原始碼連結 | 後台 `site.source_url` | AGPL 要求；關於頁與頁首顯示 |
-| 防機器人 | Turnstile site key（`member.turnstile.site_key`）＋ secret key（服務金鑰） | site key 留空就不檢查，只適合內網測試 |
+| 防機器人 | 後台「網站設定 → 防機器人（Turnstile）」：site key 與 secret key 在同一區 | site key 留空就不檢查，只適合內網測試 |
 
 確認方式（從外面）：
 
@@ -42,8 +42,7 @@ curl -s https://<網域>/api/m/config        # 註冊設定：turnstile_site_key
 ## 客服信箱
 
 1. 信箱服務（例如 Lark）產生 IMAP／SMTP「應用程式密碼」。
-2. 後台「網站設定」最上面「服務金鑰」→「客服信箱密碼」。
-3. 「網站設定」→「信箱」：確認位址與 IMAP／SMTP 主機，打開 `mail.enabled`。
+2. 後台「網站設定 → 客服信箱」：輸入應用程式密碼，確認位址與 IMAP／SMTP 主機，打開 `mail.enabled`。
 4. 第一次會匯入 `mail.import_days` 天內的舊信（不逐封通知）。
 
 新網域寄來的信常被判成垃圾信：系統也會收垃圾信匣（後台標「垃圾信」），但最好在信箱服務把寄件人標成「不是垃圾信」。
@@ -53,6 +52,12 @@ curl -s https://<網域>/api/m/config        # 註冊設定：turnstile_site_key
 1. 例如 Koofr：帳號設定產生「應用程式密碼」（不是登入密碼）。
 2. 後台「儲存與備份」填 WebDAV 帳號、密碼，按「測試連線」（寫入、讀回、刪除）。
 3. 「網站設定」→「備份」打開 `offsite.enabled`。下一次每日備份完成後會複製過去，圖片在背景陸續上傳。
+
+改用異地、不再用 R2 存資料庫備份後，R2 上舊的資料庫備份可以這樣刪掉（只刪 `backups/` 底下，圖片不受影響）：
+
+```sh
+docker compose run --rm --no-deps backup delete-r2-backups
+```
 
 **`secrets/backup_key` 一定要另外離線保存。** 沒有它，所有備份（本機、R2、異地）都解不開。
 

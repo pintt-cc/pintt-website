@@ -434,6 +434,36 @@ pub async fn images_in_storage(pool: &PgPool, storage: &str, limit: i64) -> Resu
         .collect())
 }
 
+/// 可以只留冷備份的圖：已打包上傳到異地（沒有被標成刪除）、建立超過 days 天、目前在 stores 其中之一
+pub async fn evictable(pool: &PgPool, days: i64, stores: &[String], limit: i64) -> Result<Vec<(Vec<u8>, String, String)>> {
+    Ok(sqlx::query(
+        r"SELECT i.sha256, i.storage, i.storage_key FROM archive.images i
+            JOIN ops.offsite_images o ON o.storage_key = i.storage_key AND o.pack_id IS NOT NULL AND o.gone_at IS NULL
+           WHERE i.storage = ANY($2) AND i.created_at < now() - make_interval(days => $1::int)
+           LIMIT $3",
+    )
+    .bind(days as i32)
+    .bind(stores)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|r| (r.get("sha256"), r.get("storage"), r.get("storage_key")))
+    .collect())
+}
+
+/// 只有目前還在 from 時才改（避免和搬移同時進行時互相蓋掉）
+pub async fn set_storage_from(pool: &PgPool, sha: &[u8], from: &str, to: &str) -> Result<bool> {
+    Ok(sqlx::query("UPDATE archive.images SET storage = $3 WHERE sha256 = $1 AND storage = $2")
+        .bind(sha)
+        .bind(from)
+        .bind(to)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
 pub async fn set_storage(pool: &PgPool, sha: &[u8], storage: &str) -> Result<bool> {
     Ok(sqlx::query("UPDATE archive.images SET storage = $2 WHERE sha256 = $1")
         .bind(sha)

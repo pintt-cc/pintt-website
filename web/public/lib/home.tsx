@@ -56,13 +56,13 @@ export default function HomePage(p: Props) {
     ? `${boardTitle}板・全部文章`
     : `${boardTitle ? boardTitle + "板" : ""}${{ today: "一天內", week: "一週內", month: "一個月內" }[range]}爆文`;
   return (
-    <Layout title={`${heading} · PinTT`} bbs={p.bbs} site={data.site} boards={data.boards} activeBoard={board} ticker={data.ticker}>
+    <Layout title={`${heading} · PinTT`} bbs={p.bbs} site={data.site} boards={data.boards} activeBoard={board} ticker={data.ticker}
+            meta={{ path: base, description: boardTitle ? `PTT ${boardTitle}板（${board}）近期熱門文章整理：熱度曲線、推噓統計、推文整理。與 PTT 官方無關。` : undefined }}>
       <div className="wrap layout">
         <main className="main">
           <div className="titlebar">
             <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
               <h1>{heading}</h1>
-              <span className="live">每小時快照更新</span>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               {board && (

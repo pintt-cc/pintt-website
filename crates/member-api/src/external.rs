@@ -52,12 +52,13 @@ pub async fn mail_ready(state: &AppState) -> Result<bool> {
     Ok(has_key && quota_left(state).await?)
 }
 
-/// 額度：最近 24 小時與本月（UTC）已寄出的封數都低於上限
+/// 額度：今天與本月已寄出的封數都低於上限。和 Resend 一樣以 UTC 日曆日、日曆月計
+/// （每天台灣時間早上 8 點重置），不是最近 24 小時。
 async fn quota_left(state: &AppState) -> Result<bool> {
     let s = state.live.get();
     let (day, month) = (s.int("member.email.daily_limit"), s.int("member.email.monthly_limit"));
     let r = sqlx::query(
-        "SELECT count(*) FILTER (WHERE sent_at > now() - interval '24 hours') AS d,
+        "SELECT count(*) FILTER (WHERE sent_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS d,
                 count(*) FILTER (WHERE sent_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS m
            FROM members.mail_sent WHERE sent_at > now() - interval '32 days'",
     )

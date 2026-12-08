@@ -1,6 +1,6 @@
 // 瀏覽器端呼叫會員 API（/api/m/*，由 Caddy 轉給 member-api）。改變狀態的請求一律帶 X-PinTT-CSRF。
 export class MemberError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public data: any = null) {
     super(message);
   }
 }
@@ -22,7 +22,7 @@ export async function m<T = any>(method: string, path: string, body?: unknown): 
     /* 非 JSON */
   }
   if (res.ok) return data as T;
-  throw new MemberError(res.status, data?.message ?? (res.status === 429 ? "請稍後再試" : `發生錯誤（${res.status}）`));
+  throw new MemberError(res.status, data?.message ?? (res.status === 429 ? "請稍後再試" : `發生錯誤（${res.status}）`), data);
 }
 
 export type MemberMe = {

@@ -1,20 +1,26 @@
-import { useEffect, useState } from "react";
-import { fmtTime, get, put } from "@/lib/api";
+import { useState } from "react";
+import { fmtTime, put } from "@/lib/api";
 
-// 第三方服務金鑰：加密存放，存了之後讀不回來（R2 金鑰在「儲存與備份」頁）
-const SECRETS: [string, string, string][] = [
-  ["resend.api_key", "Resend API Key", "寄會員驗證信、線上申請的確認信與通知信"],
-  ["turnstile.secret_key", "Turnstile Secret Key", "註冊與線上申請的防機器人驗證（site key 在下方「會員」）"],
-  ["mail.password", "客服信箱密碼", "Lark 的應用程式密碼（IMAP／SMTP 用，不是登入密碼）；信箱設定在下方「信箱」"],
+// 第三方服務金鑰：加密存放，存了之後讀不回來。
+// 每把金鑰顯示在它所屬的設定分類裡（和同一個服務的其他設定放在一起）。
+// R2、WebDAV 的金鑰在「儲存與備份」頁，ntfy token 在「維運」頁。
+export const SECRETS: { key: string; category: string; label: string; desc: string }[] = [
+  { key: "turnstile.secret_key", category: "防機器人（Turnstile）", label: "Turnstile Secret Key", desc: "Cloudflare Turnstile 的 secret key（不公開的那一把）" },
+  { key: "resend.api_key", category: "寄信（Resend）", label: "Resend API Key", desc: "寄會員驗證信、線上申請的確認信與通知信" },
+  { key: "mail.password", category: "客服信箱", label: "信箱的應用程式密碼", desc: "IMAP／SMTP 用（例如 Lark 的應用程式密碼），不是登入密碼" },
 ];
 
-export default function SecretKeys({ editable }: { editable: boolean }) {
-  const [secrets, setSecrets] = useState<Record<string, { updated_at: string }> | null>(null);
+export type SecretStatus = Record<string, { updated_at: string; updated_by?: string }> | null;
+
+/** 某個分類的金鑰列（沒有就不顯示） */
+export default function SecretKeys({ category, secrets, editable, reload }: {
+  category: string; secrets: SecretStatus; editable: boolean; reload: () => void;
+}) {
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
-  const load = () => get("/ops/storage").then((r) => setSecrets(r.secrets)).catch((e) => setErr(e.message));
-  useEffect(() => { load(); }, []);
+  const list = SECRETS.filter((s) => s.category === category);
+  if (list.length === 0) return null;
 
   const set = async (k: string, label: string, exists: boolean) => {
     const t = window.prompt(`貼上 ${label}。存進去之後就看不到內容了${exists ? "（留空按確定＝刪除）" : ""}：`);
@@ -22,27 +28,23 @@ export default function SecretKeys({ editable }: { editable: boolean }) {
     setErr(""); setMsg(""); setBusy(true);
     try { await put(`/ops/secrets/${k}`, { token: t || null }); setMsg(t ? `${label} 已更新` : `${label} 已刪除`); }
     catch (e: any) { setErr(e.message); }
-    finally { setBusy(false); load(); }
+    finally { setBusy(false); reload(); }
   };
 
   return (
-    <section>
-      <h3>服務金鑰</h3>
-      <p className="muted small">加密存放，存了之後讀不回來。R2 金鑰在「儲存與備份」頁，ntfy token 在「維運」頁。</p>
+    <div className="secrets">
       {err && <p className="error small">{err}</p>}
       {msg && <p className="ok small">{msg}</p>}
-      <div className="secrets">
-        {SECRETS.map(([k, label, desc]) => {
-          const s = secrets?.[k];
-          return (
-            <div key={k} className="secret-row">
-              <span><strong>{label}</strong><br /><span className="muted small">{desc}</span></span>
-              <span className="muted small">{secrets == null ? "…" : s ? `已設定 · ${fmtTime(s.updated_at)}` : "未設定"}</span>
-              {editable && <button className="secondary small" disabled={busy || secrets == null} onClick={() => set(k, label, !!s)}>{s ? "更換" : "設定"}</button>}
-            </div>
-          );
-        })}
-      </div>
-    </section>
+      {list.map(({ key, label, desc }) => {
+        const s = secrets?.[key];
+        return (
+          <div key={key} className="secret-row">
+            <span><strong>🔑 {label}</strong><br /><span className="muted small">{desc}；加密存放，存了之後讀不回來</span></span>
+            <span className="muted small">{secrets == null ? "…" : s ? `已設定 · ${fmtTime(s.updated_at)}` : "未設定"}</span>
+            {editable && <button className="secondary small" disabled={busy || secrets == null} onClick={() => set(key, label, !!s)}>{s ? "更換" : "設定"}</button>}
+          </div>
+        );
+      })}
+    </div>
   );
 }

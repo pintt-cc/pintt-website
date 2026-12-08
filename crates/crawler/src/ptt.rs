@@ -64,9 +64,10 @@ impl Client {
         *last = Instant::now();
     }
 
-    /// 只接受 `/bbs/` 底下的路徑，避免被拿來連到其他地方。
+    /// 只接受 `/bbs/` 底下的路徑與分類看板 `/cls/<數字>`，避免被拿來連到其他地方。
     pub async fn get(&self, path: &str) -> Result<Fetched> {
-        if !path.starts_with("/bbs/") || path.contains("..") {
+        let cls = path.strip_prefix("/cls/").is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|c| c.is_ascii_digit()));
+        if !(path.starts_with("/bbs/") || cls) || path.contains("..") {
             bail!("拒絕非看板路徑：{path}");
         }
         let url = format!("{BASE}{path}");

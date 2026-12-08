@@ -30,7 +30,7 @@ export function UnlockCard({ compact = false }: { compact?: boolean }) {
       <span className="unlock-icon" aria-hidden="true">🔒</span>
       <div className="unlock-text">
         <strong>請註冊並登入以解鎖更多文章</strong>
-        {!compact && <span className="muted">登入後可以看這個看板的全部文章。</span>}
+        {!compact && <span className="muted">登入後依帳號權限，可以看到更多看板文章與已刪除的文章。</span>}
       </div>
       <div className="unlock-actions">
         <Link href="/join" className="btn primary">註冊</Link>
