@@ -92,8 +92,43 @@ export default function Storage() {
         <div className="tile"><div className="label">資料庫大小</div><div className="value">{fmtBytes(d.db_bytes)}</div><div className="muted small">一律在本機</div></div>
         <div className="tile"><div className="label">圖片（本機）</div><div className="value">{fmtBytes(local.bytes)}</div><div className="muted small">{local.count.toLocaleString()} 張</div></div>
         <div className="tile"><div className="label">圖片（R2）</div><div className="value">{fmtBytes(remote.bytes)}</div><div className="muted small">{remote.count.toLocaleString()} 張</div></div>
-        <div className="tile"><div className="label">圖片（只在冷備份）</div><div className="value">{fmtBytes(cold.bytes)}</div><div className="muted small">{cold.count.toLocaleString()} 張</div></div>
+        <div className="tile"><div className="label">圖片（只在冷儲存）</div><div className="value">{fmtBytes(cold.bytes)}</div><div className="muted small">{cold.count.toLocaleString()} 張</div></div>
       </div>
+
+      <section className="panel">
+        <header><h3>舊文冷儲存</h3>{d.archive.enabled ? <Pill st={d.archive.ok === null ? null : { ok: d.archive.ok, detail: d.archive.detail, checked_at: null, requested_at: null }} idle="等待第一次搬移" /> : <span className="pill">未開啟</span>}</header>
+        <p className="muted small">
+          {d.archive.keep_days > 0
+            ? `發文超過 ${d.archive.keep_days} 天的一般文章與補回的舊文會搬到冷儲存。`
+            : "一般文章保留在伺服器，補回的舊文會搬到冷儲存。"}
+          會員要看時排隊取回（要等一下）。開關與天數在「網站設定 → 舊文冷儲存」。
+        </p>
+        <div className="tiles">
+          <div className="tile"><div className="label">冷儲存的舊文</div><div className="value">{d.archive.records.toLocaleString()} 篇</div><div className="muted small">{d.archive.packs.toLocaleString()} 包 · {fmtBytes(d.archive.bytes)} · {d.archive.boards} 個看板</div></div>
+          <div className="tile"><div className="label">排隊取回</div><div className="value">{d.archive.waiting}</div><div className="muted small">快取 {d.archive.cached.toLocaleString()} 筆 · {fmtBytes(d.archive.cache_bytes)}</div></div>
+          <div className="tile"><div className="label">從冷儲存刪除</div><div className="value">{d.archive.gone_pending} 待處理</div><div className="muted small">已刪除 {d.archive.gone_done}</div></div>
+        </div>
+        {d.archive.detail?.message && <p className="small muted">{d.archive.detail.message}</p>}
+        {sup && (
+          <details>
+            <summary>從冷儲存刪除一篇舊文（清除申請、法律要求）</summary>
+            <p className="muted small">貼上 PTT 或 PinTT 的文章網址。立刻不再提供，冷儲存上的那一份會在處理後重寫刪除（14 天內）。需要重新驗證身分。</p>
+            <form onSubmit={(e) => {
+              e.preventDefault();
+              const f = new FormData(e.currentTarget);
+              const url = String(f.get("url") ?? "").trim();
+              if (!url || !window.confirm(`確定從冷儲存刪除這篇？\n${url}\n刪除後無法復原。`)) return;
+              run("archive-purge", () => post("/ops/storage/archive-purge", { url, note: String(f.get("note") ?? "") || null }), "已排入刪除");
+            }}>
+              <div className="fields">
+                <label>文章網址<input name="url" placeholder="https://www.ptt.cc/bbs/…/M.….html" disabled={!!busy} /></label>
+                <label>備註<input name="note" maxLength={200} disabled={!!busy} /></label>
+              </div>
+              <button type="submit" disabled={!!busy}>刪除</button>
+            </form>
+          </details>
+        )}
+      </section>
 
       <section className="panel">
         <header><h3>Cloudflare R2 連線</h3><Pill st={r2Ready ? d.r2 : null} idle={r2Ready ? "等待測試" : "尚未設定"} /></header>
@@ -148,7 +183,7 @@ export default function Storage() {
           <div className="bar"><span style={{ width: `${(100 * inTarget) / totalImgs}%` }} /></div>
           <span className="small muted">{inTarget.toLocaleString()} / {(local.count + remote.count).toLocaleString()} 張已在{s.images_r2 ? " R2" : "本機"}</span>
         </div>
-        <p className="muted small">兩邊的圖都讀得到，切換位置不會讓已存的圖消失。只想用冷備份（不用 R2）時：選「本機」，並在下面的異地備份設定本機保留天數。</p>
+        <p className="muted small">兩邊的圖都讀得到，切換位置不會讓已存的圖消失。只想用冷儲存（不用 R2）時：選「本機」，並在下面的冷儲存設定本機保留天數。</p>
       </section>
 
       <section className="panel">
@@ -180,7 +215,7 @@ export default function Storage() {
         <p className="small muted">{lastOk ? `最近一次成功：${fmtTime(lastOk.finished_at)}（${lastOk.target === "r2" ? "R2" : "本機"}，${fmtBytes(lastOk.bytes)}）` : "還沒有成功的備份。"}{d.backup?.ok === false && <span className="error"> {d.backup.detail?.message}</span>}</p>
         {d.backups.length > 0 && (
           <table>
-            <thead><tr><th>名稱</th><th>位置</th><th>觸發</th><th>時間</th><th>大小</th><th>狀態</th><th>異地</th></tr></thead>
+            <thead><tr><th>名稱</th><th>位置</th><th>觸發</th><th>時間</th><th>大小</th><th>狀態</th><th>冷儲存</th></tr></thead>
             <tbody>
               {d.backups.slice(0, 10).map((b: any) => (
                 <tr key={b.name} className={b.deleted_at ? "muted" : ""}>
@@ -198,16 +233,25 @@ export default function Storage() {
         )}
         <details className="small">
           <summary>怎麼還原</summary>
-          <pre className="body">{`# 1. 解密成 pg_dump 檔（R2 上的備份加 --r2）
-docker compose run --rm -T backup decrypt <名稱> [--r2] > pintt.dump
-# （異地 WebDAV 上的備份改加 --offsite）
-# 2. 還原到資料庫（會覆蓋現有資料，請先確認）
-docker compose exec -T db pg_restore -U pintt_owner -d pintt --clean --if-exists < pintt.dump`}</pre>
+          <pre className="body">{`# 備份兩種：完整備份（冷儲存，每天）、網站資料（不含文章推文；本機留最新一份＋冷儲存每小時一份）
+# 已搬到冷儲存的文章本來就只在冷儲存的 archive/，不在這些備份裡；資料庫還原後就能照常取回
+# pg_restore 會覆蓋現有資料，請先確認
+
+# 一、資料庫壞了、硬碟還在：先用本機的網站資料讓網站回來（會員、設定、後台、冷儲存的索引紀錄；沒有近期文章）
+docker compose run --rm -T backup decrypt pintt-site-<日期時間> > site.dump
+docker compose exec -T db pg_restore -U pintt_owner -d pintt --clean --if-exists < site.dump
+
+# 二、完整還原：冷儲存的最新一份完整備份
+docker compose run --rm -T backup decrypt pintt-<日期時間> --offsite > pintt.dump
+docker compose exec -T db pg_restore -U pintt_owner -d pintt --clean --if-exists < pintt.dump
+
+# 舊文的索引段遺失或損毀時：重新讀每一包、重寫索引
+docker compose run --rm -T backup rebuild-archive-index`}</pre>
         </details>
       </section>
 
       <section className="panel">
-        <header><h3>異地備份（WebDAV，例如 Koofr）</h3>{s.offsite_enabled ? <Pill st={d.offsite} idle="等待第一次同步" /> : <span className="pill">{offReady ? "未開啟" : "尚未設定"}</span>}</header>
+        <header><h3>冷儲存（WebDAV，例如 Koofr）</h3>{s.offsite_enabled ? <Pill st={d.offsite} idle="等待第一次同步" /> : <span className="pill">{offReady ? "未開啟" : "尚未設定"}</span>}</header>
         <p className="muted small">把資料庫備份與備份圖片<strong>在這台主機上先加密</strong>（同一把 <code>backup_key</code>）再上傳，WebDAV 那邊只看得到加密內容與打亂過的檔名。R2 或這台主機出事時，還有一份在別的地方。</p>
         <ol className="steps">
           <li className={s.offsite_url && s.offsite_folder ? "done" : ""}>
@@ -243,18 +287,18 @@ docker compose exec -T db pg_restore -U pintt_owner -d pintt --clean --if-exists
             {offReady && <button className="secondary small" disabled={!!busy || offTesting} onClick={() => run("offtest", () => post("/ops/storage/offsite-test"), "已要求測試，30 秒內更新")}>{offTesting ? "測試中…" : "測試連線"}</button>}
           </li>
           <li className={s.offsite_enabled ? "done" : ""}>
-            <div className="step-title">開始異地備份</div>
+            <div className="step-title">開始使用冷儲存</div>
             <label className="toggle">
-              <input type="checkbox" checked={s.offsite_enabled} disabled={!sup || !!busy || (!s.offsite_enabled && !offTested)} onChange={(e) => setting("offsite.enabled", e.target.checked, e.target.checked ? "已開啟異地備份" : "已關閉異地備份")} />
-              <span>開啟異地備份{!s.offsite_enabled && !offTested && <span className="muted small">（要先測試連線成功）</span>}</span>
+              <input type="checkbox" checked={s.offsite_enabled} disabled={!sup || !!busy || (!s.offsite_enabled && !offTested)} onChange={(e) => setting("offsite.enabled", e.target.checked, e.target.checked ? "已開啟冷儲存" : "已關閉冷儲存")} />
+              <span>開啟冷儲存{!s.offsite_enabled && !offTested && <span className="muted small">（要先測試連線成功）</span>}</span>
             </label>
             <label className="toggle">
-              <input type="checkbox" checked={s.offsite_images} disabled={!sup || !!busy} onChange={(e) => setting("offsite.images", e.target.checked, e.target.checked ? "異地備份包含圖片" : "異地備份不含圖片")} />
-              <span>包含備份圖片<span className="muted small">（逐張加密上傳；圖片被刪除時異地那份也刪除）</span></span>
+              <input type="checkbox" checked={s.offsite_images} disabled={!sup || !!busy} onChange={(e) => setting("offsite.images", e.target.checked, e.target.checked ? "冷儲存包含圖片" : "冷儲存不含圖片")} />
+              <span>包含備份圖片<span className="muted small">（逐張加密上傳；圖片被刪除時冷儲存那份也刪除）</span></span>
             </label>
             <div className="fields inline">
-              <label>異地保留最近幾份資料庫備份
-                <select value={s.offsite_keep} disabled={!sup || !!busy} onChange={(e) => setting("offsite.keep", Number(e.target.value), "已更新異地保留份數")}>
+              <label>冷儲存保留最近幾份資料庫備份
+                <select value={s.offsite_keep} disabled={!sup || !!busy} onChange={(e) => setting("offsite.keep", Number(e.target.value), "已更新冷儲存保留份數")}>
                   {[3, 7, 14, 30, 60].concat([s.offsite_keep]).filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => a - b).map((n) => <option key={n} value={n}>{n} 份</option>)}
                 </select>
               </label>
@@ -277,18 +321,21 @@ docker compose exec -T db pg_restore -U pintt_owner -d pintt --clean --if-exists
               </label>
             </div>
             <p className="muted small">
-              超過天數、而且已經打包上傳的圖，會從本機／R2 刪掉，只留冷備份。有權限的會員在原圖失效時會看到「正在從冷備份還原…」，取回後顯示（快取閒置 7 天後清掉）。
+              超過天數、而且已經打包上傳的圖，會從本機／R2 刪掉，只留冷儲存。有權限的會員在原圖失效時會看到「正在從冷儲存還原…」，取回後顯示（快取閒置 7 天後清掉）。
               {d.restores && ` 目前：等待取回 ${d.restores.waiting} 張、快取中 ${d.restores.cached} 張${d.restores.failed ? `、失敗 ${d.restores.failed} 張` : ""}。`}
             </p>
-            <p className="small muted">{lastOff ? `最近一次異地的資料庫備份：${lastOff.name}（${fmtTime(lastOff.offsite_at)}）` : s.offsite_enabled ? "資料庫備份會在下一次備份時一起上傳（也可以按上面的「立即備份」）。" : ""}</p>
+            <p className="small muted">{lastOff ? `最近一次冷儲存的資料庫備份：${lastOff.name}（${fmtTime(lastOff.offsite_at)}）` : s.offsite_enabled ? "資料庫備份會在下一次備份時一起上傳（也可以按上面的「立即備份」）。" : ""}</p>
           </li>
         </ol>
         <details className="small">
           <summary>主機整台不見時怎麼還原</summary>
           <pre className="body">{`# 需要：secrets/backup_key（請離線保存）＋ 從 WebDAV 下載回來的資料夾
-# 資料夾結構：<資料夾>/db/<備份名稱>/  與  <資料夾>/images/
-# 1. 資料庫：解開其中一份備份，再 pg_restore
+# 資料夾結構：<資料夾>/db/<備份名稱>/、<資料夾>/archive/、<資料夾>/images/
+# 1. 資料庫：解開最新一份完整備份（db/pintt-<日期時間>），pg_restore；之後舊文照常從冷儲存的 archive/ 取回
 docker compose run --rm -T -v "$PWD/restore:/restore:ro" backup decrypt-dir /restore/db/<備份名稱> > pintt.dump
+docker compose exec -T db pg_restore -U pintt_owner -d pintt --clean --if-exists < pintt.dump
+#    舊文也可以不靠資料庫全部解開（每篇一行 JSON）
+docker compose run --rm -T -v "$PWD/restore:/restore:ro" backup decrypt-archive /restore/archive/packs > articles.jsonl
 # 2. 圖片：解開後依原本的路徑放好，之後可放回圖片 volume 或上傳到 R2
 docker compose run --rm -v "$PWD/restore:/restore" backup decrypt-images /restore/images /restore/images-plain`}</pre>
         </details>

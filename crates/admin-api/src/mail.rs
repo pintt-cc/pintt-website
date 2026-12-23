@@ -174,3 +174,16 @@ pub async fn reply(State(state): State<AppState>, me: Admin, Path(id): Path<i64>
     tx.commit().await?;
     Ok(Json(json!({ "ok": true, "outbox": oid })))
 }
+
+pub async fn retry_reply(State(state): State<AppState>, me: Admin, Path((id, reply)): Path<(i64, i64)>) -> ApiResult<Json<Value>> {
+    me.require(Role::Reviewer)?;
+    let mut tx = state.pool.begin().await?;
+    let changed = sqlx::query(
+        r"UPDATE mail.outbox SET attempts = 0, gave_up = false, last_error = NULL, next_attempt_at = now()
+           WHERE id = $1 AND reply_to = $2 AND sent_at IS NULL AND gave_up",
+    ).bind(reply).bind(id).execute(&mut *tx).await?.rows_affected();
+    if changed == 0 { return Err(ApiError::Conflict("只有寄送失敗的回覆可以重寄")); }
+    audit::log(&mut *tx, &me.actor(), "mail_reply_retry", Some("mail"), Some(id.to_string()), json!({ "outbox": reply })).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "ok": true })))
+}

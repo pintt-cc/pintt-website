@@ -12,11 +12,13 @@
                               │ tunnel（主機不開任何對外連接埠）
                          cloudflared（選用，profile tunnel）
                               │ edge 網路
- 內網／VPN ──9443/9444──▶ admin-web（Caddy）
+ 內網／VPN ──9443/9444/9445──▶ admin-web（Caddy）
                          │  :9443 後台（自有憑證）      → admin-web 靜態檔 + /api/* → admin-api:8081
                          │  :9444 公開站內網預覽        ┐
                          │  :8080 公開站 tunnel 入口    ├→ /api/m/* → member-api:8083；其他 → public-web:3000
                          │  :8081 後台 tunnel 入口（需有 Access 標頭）→ 同 :9443
+                         │  :9445 pintt-viewer 內網預覽 ┐
+                         │  :8082 pintt-viewer tunnel 入口 ┴→ /api/* → public-web:3000；其他 → viewer-web:8080（靜態檔）
                               │ backend 網路（internal，不能連外）
    public-web（Next.js SSR）──▶ public-api:8082
    public-api / member-api / admin-api / crawler / imager / backup / notifier ──▶ db（PostgreSQL）
@@ -45,7 +47,7 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 | `requests` | 線上刪除申請、證明圖片（加密） | member-api | admin-api |
 | `admin` | 管理員、Session、稽核紀錄（雜湊鏈，禁止 UPDATE／DELETE） | admin-api | admin-api、notifier（驗鏈） |
 | `config` | `settings`（改過的設定值）、`settings_history`、`secrets`（加密的第三方金鑰） | admin-api | 各服務（secrets 依 RLS 只讀得到自己的） |
-| `ops` | 通知佇列、異常狀態、備份紀錄、瀏覽紀錄、異地備份圖片 | 各服務 | admin-api、notifier |
+| `ops` | 通知佇列、異常狀態、備份紀錄、瀏覽紀錄、冷儲存圖片 | 各服務 | admin-api、notifier |
 | `mail` | 客服信件（加密）、寄信佇列、各資料夾收信進度 | notifier、admin-api（回覆排入佇列） | admin-api |
 
 角色：`pintt_owner`（只給 migrate）、`pintt_crawler`、`pintt_public`、`pintt_imager`、`pintt_admin`、`pintt_member`、
@@ -58,7 +60,8 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 - 金鑰檔：`ip_key`（文章 IP、瀏覽紀錄 IP）、`totp_key`（管理員 TOTP）、`member_key`（會員 Email／IP 雜湊、TOTP）、
   `secrets_key`（`config.secrets`、客服信件）、`backup_key`（備份檔）。**換掉任何一個，舊資料就解不開。**
 - Email、IP 需要比對時只存帶金鑰的雜湊（HMAC），不存原文。
-- PTT 文章系統行裡的 IP，爬蟲擷取時就換成 `⟦ip:N⟧` 標記，原值加密另存。
+- PTT 文章系統行裡的 IP，爬蟲擷取時就換成 `⟦ip:N⟧` 標記，原值加密另存。內文裡文字形式的推文行（「推 帳號: 內容 IP 時間」，例如作者引用的推文）的 IP 也一樣處理。
+  public-api 與 member-api 輸出內文時，這種行的 IP 一律拿掉、帳號照 `site.mask_ids` 遮蔽（舊資料裡若還有明碼 IP 也不會送出）。
 
 ## 網站設定
 
@@ -89,6 +92,7 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 1. **發現**：預設掃 ALLPOST（全站新文章彙整），從最新一頁往回翻到已知文章為止；也可以改成逐一掃描已啟用的看板。
 2. **擷取**：抓文章頁，解析標題、作者、內文、推文。
    - 系統行的 IP 換成 `⟦ip:N⟧`。
+   - 作者編輯過文章時，PTT 網頁版把編輯紀錄之後的推文當成普通文字（不在 `div.push` 裡）：這種行照原本的順序轉回推文（`promote_text_pushes`）。
    - 作者在推文之間用修改內文補的文字，前面加上 `⟦push:N⟧`（出現在第 N 則推文之後）；
      public-api／member-api 的 `split_replies()` 把它拆出來，前端插回推文之間。
    - 簽名檔依 PTT ID 另外存，公開頁不顯示、裡面的圖片不抓（`ptt_text.rs`）。
@@ -100,28 +104,71 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
    （作者自刪、板主刪除、過期、原因不明，見 `deletion.rs`）。
 6. **看板中文名**：常見看板用固定對照表（`common/src/board_names.rs`）；其他看板由爬蟲每週讀一次 PTT 分類看板（`/cls/`）
    取得中文簡稱（`board_dir.rs`，存在 `archive.board_directory`）。對照表優先，因為板主會把簡稱改成玩笑字。
-7. 對 PTT 的請求間隔最少 1 秒（程式底線），User-Agent 是 `pintt-mirror/0.1 (+https://pintt.cc)`，**不偽裝瀏覽器**。
+7. **補舊文**（`backfill.rs`、`pttweb.rs`，設定 `backfill.*`）：獨立的背景工作，從 pttweb.cc 由新往舊補開站前的文章，
+   用自己的連線與節流（`backfill.pttweb_gap_ms`），不佔用對 PTT 的請求額度。
+   - pttweb 的看板列表 `/bbs/<看板>/page?n=<n>`：n 從最舊（25）起算、每頁 25 篇；除了 PTT 目前還在的，也保留它開始收錄
+     （約 2017 年底）之後被 PTT 回收（過期）或刪除的文章。各看板輪流往舊翻（`backfill_boards.next_page` 存 n），`*` = 所有已收錄的看板。
+   - 文章頁轉回 PTT 的 HTML 格式，交給 `ptt::parse_article`（IP 遮蔽、推文之間的補充、簽名檔都照舊）。
+     pttweb 只放前後各約 40 則推文；被截斷而 PTT 上還在的改抓 PTT，不在了就留部分推文（`pushes_partial`）。
+   - 「已回收」→ 已刪除：過期（`ptt_delete_reason = expired`）；「已刪文」→ 已刪除：原因不明（`vanished`，`state = deleted`）。
+     來源記在 `source`（只在後台顯示）。
+   - 補回的文章 `backfill_at` 不為 NULL：只抓一次、直接定案、不複查，不抓文章圖片與連結預覽的縮圖
+     （imager 依 `backfill_at` 略過；預覽的文字與縮網址照做），「變爆時間」記成發文時間；`pub.articles` 排除它們。
+   - 開站後才發、但當時漏抓的文章不算補檔，直接交給一般流程。資料庫超過 `backfill.max_db_gb` 自動暫停。
+8. 對 PTT 的請求間隔最少 1 秒（程式底線），User-Agent 是 `pintt-mirror/0.1 (+https://pintt.cc)`，**不偽裝瀏覽器**。
+
+## 舊文冷儲存（0047，`crates/backup/src/archive.rs`）
+
+`archive.keep_days` 預設為 0，一般文章保留在伺服器，補回的舊文搬到冷儲存（WebDAV）。設定為正數時，一般文章超過該發文天數也會搬移。
+
+- **搬移**（backup 服務，每 10 分鐘一輪）：已擷取、停止觀察的回填文章，以及開啟依天數搬移時已超過保留天數的一般文章，一批最多 2,000 篇。
+  每篇組成 JSON（原本的文章 id、看板、代碼、內文、推文、推噓、刪除分類、熱度、版本、連結、預覽…）→ deflate → backup_key 加密，
+  打成約 48 MB 一包（格式同圖片包）放在 `archive/packs/<年>/<月>/`，回讀第一筆確認後，索引項目先暫存在 `ops.archive_pending`，
+  在同一個交易裡記錄並呼叫 `archive.evict()` 整筆刪除。
+- **索引**（0048、0051）：同一看板月份累積 5,000 篇或放滿 7 天，就寫成「看板＋月份」的索引段；一輪寫出的所有段合成一個
+  索引包 `archive/idx/<年>/<月>/…pack`（格式同文章包），`ops.archive_segments` 記每段的位置，讀的時候用 HTTP Range 只抓那一段。
+  同一看板月份的小段累積到 8 段就合併；沒有段指到的索引包刪掉。不會在冷儲存上產生大量小檔或資料夾。
+- **讀**：會員打開舊文 → member-api 排入 `ops.archive_requests` 並回 202（前端顯示「正在從冷儲存還原…」每 10 秒再問）
+  → backup 服務一次處理一個：讀那個月的索引段、用 HTTP Range 只抓那一篇 → 放進 `ops.archive_cache`（上限 `archive.cache_mb`）。
+  權限、遮蔽規則（依文章 id）在讀取時套用。已搬到冷儲存的內容透過會員 API 依權限提供。
+- **舊文搜尋**：會員指定看板與年份，取回那一年各月份的索引（標題、作者、時間、推文數、分類）放進快取後比對。不搜內文、不能一次搜全站。
+- **收藏、遮蔽規則、申請**不再以外鍵連到文章（文章整筆刪除時不連帶刪除），一律用原本的文章 id；收藏另外記下標題等顯示用的資料。
+  刪除申請遇到冷儲存的文章時先排入取回，取回後 `requests.find_article` 從快取找得到，流程照舊。
+- **從冷儲存刪除**（後台「儲存與備份」或清除申請）：記在 `ops.archive_gone`，立刻不再提供；backup 服務重寫所在的包與指到它的索引段，舊檔刪掉。
+- **抽查**：每週隨機抽幾段索引、各抽幾篇取回解密確認；**重建索引**：`backup rebuild-archive-index` 重新讀每一包（每筆自帶身分）重寫索引段；
+  **不靠資料庫**：`backup decrypt-archive <archive/packs>` 解開所有舊文（每篇一行 JSON）。
+- 冷儲存上的舊文只有一份；要更安全請自行備份 WebDAV 空間。
 
 ## 圖片（imager）
 
 - 只抓白名單圖床（`archive.image_hosts`），只連公網位址，轉址不能離開白名單（SSRF 防護）。
+- 特殊網址（`crates/imager/src/target.rs`）：
+  - imgur 單張頁面直接換成 i.imgur.com；
+  - ibb.co 分享頁是「一張圖一個網頁」，先抓網頁讀 `og:image`，真正的圖片網址（必須也在白名單，i.ibb.co）記在 `image_sources.direct_url`，網站用它顯示原圖；
+  - YouTube 影片連結備份影片的預覽圖（i.ytimg.com，先試 maxresdefault，沒有就用 hqdefault）。網站卡片用預覽圖當封面，內文仍顯示影片卡片。
 - 移除中繼資料；一般版 200KB 以上轉 WebP、長邊 2048；文章變爆文後另抓高畫質版。
 - 以內容雜湊存放（本機 volume 或 S3 相容儲存），近似重複的圖會合併。
 - 某些圖床從正式機連不上時，可以設定 `imager.catch.*` 改由另一台機器的 [pintt-catch](https://github.com/pintt-cc/pintt-catch) 代抓。
 - 被限流（HTTP 429）時，依「直連／代抓」分開冷卻，冷卻時間指數增加。
 - 公開頁的圖片是**直接連原始圖床**；備份的圖片只給有「看備份圖片」權限的會員，在原圖載入失敗時顯示。
-- **冷備份**（backup 服務的 `packs.rs`）：圖片逐張加密（backup_key），約 48 MB 打成一包上傳到 WebDAV（例如 Koofr），
+- **首頁卡片縮圖**（0054、`crates/imager/src/thumbs.rs`）：公開文章卡片上的前 4 張（imgur 用 imgur 自己的縮小版、YouTube 用 YouTube 的預覽圖、
+  動圖與本來就小的圖除外），imager 每 5 分鐘從已備份的圖做一張 WebP（短邊 480、長邊 960，太細長的先從中間裁到 5:2），
+  放在 `thumbs` volume、記在 `archive.image_thumbs`。依發文時間超過 `imager.thumb.keep_days`（預設 14）天、或文章不再公開就刪掉。
+  public-api `/api/th/<雜湊>.webp`（public-web 轉交）只給 `pub.image_thumbs` 查得到的，快取一天；首頁 API 的 `thumbs` 和 `images` 同順序。
+  原圖已只在冷儲存的不做（不為縮圖去取回）。點開放大、文章內文仍連原圖床。
+- **冷儲存**（backup 服務的 `packs.rs`）：圖片逐張加密（backup_key），約 48 MB 打成一包上傳到 WebDAV（例如 Koofr），
   不會在雲端硬碟留下上百萬個小檔；包放在 `images/packs/<年>/<月>/`，每個資料夾最多幾百個檔。早期逐張上傳的單檔會在重新打包後自動刪除。
   打包順序依圖片所屬文章的發文時間，同一篇文章的圖盡量在同一包，還原一篇文章通常只需要讀一包。`ops.offsite_images` 記錄每張在哪一包、哪個位置，取回時用 HTTP Range 只下載那一段。
   - `imager.local_keep_days` > 0 時，已打包、超過天數的圖由 imager 從本機／R2 刪掉，`archive.images.storage` 改成 `offsite`。
-  - 會員看只在冷備份的圖：member-api `/api/m/img/{id}` 排入 `ops.image_restores` 並回 202，前端顯示「正在從冷備份還原…」並每 10 秒再問；
+  - 會員看只在冷儲存的圖：member-api `/api/m/img/{id}` 排入 `ops.image_restores` 並回 202，前端顯示「正在從冷儲存還原…」並每 10 秒再問；
     backup 服務取回後放進 `image-cache` volume（member-api 唯讀），閒置 7 天後清掉。
   - 圖片被刪除後，包裡那筆標上 `gone_at`，7 天後重寫那一包把它拿掉（和隱私權政策的「備份中最長約 14 天」一致）。
   - 主機整台不見時：把 WebDAV 上的 `images/` 整個下載回來，`backup decrypt-images` 會解開 `.pack` 與舊的逐張 `.enc`，不需要資料庫。
 
 ## 公開站與會員
 
-- **public-web** 是 Next.js 伺服器端渲染，每頁向 public-api 發一次請求（`/api/home`、`/api/a/{board}/{pid}`、`/api/site`、`/api/sitemap`）。
+- **public-web** 是 Next.js 伺服器端渲染，每頁向 public-api 發一次請求（`/api/home`、`/api/a/{board}/{pid}`、`/api/site`、`/api/sitemap`、`/api/search`）。
+- **搜尋**（`/search`）：只搜標題，空白分隔的關鍵字都要出現（`pintt_common::search`，ILIKE）。沒登入走 public-api（公開爆文）；登入後瀏覽器改呼叫 member-api `/search`，依會員權限過濾（同 `visible_sql!`）。資料量變大、變慢時再考慮全文索引。
 - public-api 只讀 `pub.*`：公開期間（`site.public_days`）、遮蔽、ID 遮字都已在檢視表或 API 內處理，**不會把 IP 或未公開內容送到前端**。
 - 會員功能直接由瀏覽器呼叫 `/api/m/*`（member-api）：註冊（Turnstile + Email 驗證）、登入（密碼 + TOTP）、收藏、閱讀。
 - **會員能看到什麼**（`member-api/src/reading.rs`）：公開期間內的爆文，或者（是爆文，或有「整個看板」權限）且符合該文章分類的權限
@@ -147,6 +194,21 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 
 ## 備份
 
-- 每天 `backup.hour`（台灣時間）用 pg_dump 備份，邊讀邊切成 32 MB 一段，每段用 `backup_key` 加密，存本機或 R2。
-- 異地備份（`offsite.*`，WebDAV，例如 Koofr）：每份備份完成後再複製一份；圖片在背景逐張加密、打包上傳（`images/packs/<年>/<月>/…pack`），包內每筆的名稱是 HMAC 雜湊。資料庫備份放 `db/<名稱>/`，只留最近幾份，不需要分層。
-- 還原方式見 [deploy.md](deploy.md)；主機整台不見時，只要 `backup_key` 就能從異地檔案還原，不需要資料庫。
+- 每天 `backup.hour`（台灣時間）用 pg_dump 做**完整備份**（伺服器只有近期文章，所以不大），邊讀邊切成 32 MB 一段、每段用 `backup_key` 加密，
+  開了冷儲存就直接上傳冷儲存（保留 `offsite.keep` 份），失敗才暫存本機並通知。
+- **網站資料備份**（不含文章、推文、版本、快照、連結、圖片紀錄）：本機每天一份（`backup.keep`）；開了冷儲存時每小時上傳一份（`backup.site_offsite_keep`）。
+- 舊文在冷儲存的 `archive/`（見上），圖片在 `images/packs/`；這兩者本身就是冷儲存上的那一份，不在每天的備份裡。
+- 還原方式見 [deploy.md](deploy.md)；主機整台不見時，只要 `backup_key` 就能從冷儲存檔案還原資料庫、解開舊文與圖片，不需要原本的資料庫。
+
+## pintt-viewer（瀏覽 App）
+
+`viewer-web` 是另一個專案 pintt-viewer 建出來的靜態檔（React＋一小塊 WebAssembly），這個 repo 只提供它需要的東西：
+
+- **入口**：admin-web 的 `:8082`（tunnel，例如 viewer.pintt.cc）與 `:9445`（內網）。`/api/*` 轉給 public-web，其餘給 viewer-web。
+  `/api/m/*` 直接回 401（App 沒有會員功能，不碰 member-api）。整個網域帶 `X-Robots-Tag: noindex, follow`：內容和公開站重複，不給搜尋引擎收錄。
+- **API**（public-web 的 `pages/api/viewer/`）：`/api/viewer/a/{board}/{pid}` 是文章頁的完整資料；`/api/viewer/boards` 是看板清單。
+  列表與搜尋沿用 `/api/app/home`、`/api/app/search`。
+- **預先載入不算瀏覽**：App 會在讀者點之前先把文章拿回去（`?peek=1`），public-api 這時不寫 `ops.pageviews`；讀者真的打開時 App 會再要一次。
+- **讀者裝置上的資料**：App 把看過的文章存在讀者的瀏覽器（IndexedDB），最多 300 篇、3 天沒向伺服器確認就刪；伺服器回 404／410 時立刻刪。
+  所以下架、遮蔽後，讀者裝置上的舊內容最晚 3 天內消失（有連線時，下次打開那一篇就會消失）。改這個行為要同時改關於頁的隱私權政策。
+- 映像檔 `pintt-viewer-web:dev` 不在這裡建置；沒有它時其他服務照常，viewer 網域回 502。

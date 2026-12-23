@@ -10,6 +10,7 @@ use tokio::time::{timeout, Duration};
 const API: &str = "/v1.47";
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct Docker {
     pub socket: String,
 }
@@ -31,7 +32,11 @@ impl Docker {
     }
 
     pub async fn json(&self, path: &str) -> Result<Value> {
-        let (st, body) = self.call("GET", path, Duration::from_secs(15)).await?;
+        self.json_within(path, Duration::from_secs(15)).await
+    }
+
+    pub async fn json_within(&self, path: &str, wait: Duration) -> Result<Value> {
+        let (st, body) = self.call("GET", path, wait).await?;
         if st != 200 {
             bail!("Docker 回應 {st}：{}", String::from_utf8_lossy(&body).chars().take(200).collect::<String>());
         }

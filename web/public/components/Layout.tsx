@@ -1,11 +1,13 @@
 import Head from "next/head";
 import Link from "next/link";
+import { useRouter } from "next/router";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import LightboxHost from "./Lightbox";
 import Logo from "./Logo";
 import MemberLinks from "./MemberLinks";
 import type { Board, Brief, Site } from "@/lib/types";
 import { articleHref, titleOf } from "@/lib/format";
+import { promptInstall } from "@/lib/install";
 
 export const FALLBACK_BOARDS: Board[] = [
   { name: "Gossiping", title: "八卦" },
@@ -14,23 +16,28 @@ export const FALLBACK_BOARDS: Board[] = [
 ];
 
 export default function Layout({
-  title, bbs: initialBbs, site, boards, activeBoard, ticker, children, noindex, meta,
+  title, bbs: initialBbs, site, boards, activeBoard, ticker, children, noindex, meta, jsonLd,
 }: {
   title: string; bbs: boolean; site?: Site; boards?: Board[]; activeBoard?: string | null; ticker?: Brief[];
   children: ReactNode; noindex?: boolean;
   /** 分享預覽（Discord、LINE、Facebook、X 等讀 Open Graph 標籤）：說明、圖片（絕對網址）、這頁的路徑 */
-  meta?: { description?: string; image?: string; path?: string; type?: "website" | "article" };
+  meta?: {
+    description?: string;
+    image?: string;
+    path?: string;
+    type?: "website" | "article";
+    publishedTime?: string;
+    modifiedTime?: string | null;
+    section?: string;
+  };
+  /** 結構化資料（JSON-LD，例如 DiscussionForumPosting / BreadcrumbList） */
+  jsonLd?: Record<string, unknown> | Record<string, unknown>[];
 }) {
   const [bbs, setBbs] = useState(initialBbs);
   const toggle = () => {
     const next = !bbs;
     setBbs(next);
     document.cookie = `bbs=${next ? 1 : 0}; path=/; max-age=31536000; samesite=lax`;
-  };
-  // 置頂公告列可以關閉，記在 cookie（一年）；完整說明仍在「關於」頁
-  const closeNotice = () => {
-    document.cookie = "nb=0; path=/; max-age=31536000; samesite=lax";
-    document.documentElement.classList.add("nb-off");
   };
   // 看板列：頁面有帶就用；沒帶的頁面（關於、會員、申請…）向 API 取同一份，全站一致。
   // 取得前先用上一頁記下的（sessionStorage），都沒有才用預設三個板
@@ -64,17 +71,39 @@ export default function Layout({
       }
     }).catch(() => {});
   }, [site, needBoards]);
-  const srcOk = /^https:\/\//.test(src);
   const base = site?.base_url && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(site.base_url.replace(/\/$/, "")) ? site.base_url.replace(/\/$/, "") : "";
   const desc = (meta?.description ?? "PTT 熱門文章整理：熱度曲線、推噓統計、推文整理、BBS 風格。與 PTT 官方無關。").slice(0, 200);
+  // 首頁的網站名稱（Google 搜尋結果顯示「PinTT」而不是網域）
+  const { pathname } = useRouter();
+  const siteLd = pathname === "/" && base
+    ? JSON.stringify({ "@context": "https://schema.org", "@type": "WebSite", name: "PinTT", alternateName: ["pintt.cc"], url: `${base}/` }).replace(/</g, "\\u003c")
+    : null;
+  const extraLd = (Array.isArray(jsonLd) ? jsonLd : jsonLd ? [jsonLd] : []).map((obj) =>
+    JSON.stringify(obj).replace(/</g, "\\u003c")
+  );
+  const canonicalPath = meta?.path ?? (pathname === "/" || pathname === "/boards" || pathname === "/about" ? pathname : undefined);
   const ogImage = meta?.image && /^https:\/\//.test(meta.image) ? meta.image : base ? `${base}/og-logo.png` : "";
   return (
     <div className={"app" + (bbs ? " bbs" : "")}>
       <Head>
         <title>{title}</title>
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        {/* 搜尋引擎多半要點陣圖（48 的倍數）：.ico 與 PNG 都給，支援的瀏覽器用 SVG */}
+        <link rel="icon" href="/favicon.ico" sizes="48x48" />
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-        {(noindex || !site?.indexable) && <meta name="robots" content="noindex, nofollow" />}
+        <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192" />
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+        {/* 加到主畫面後以獨立視窗開啟 */}
+        <link rel="manifest" href="/manifest.webmanifest" />
+        <meta name="apple-mobile-web-app-title" content="PinTT" />
+        {base && !noindex && canonicalPath && <link rel="canonical" href={base + canonicalPath} />}
+        {siteLd && <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: siteLd }} />}
+        {extraLd.map((s, i) => (
+          <script key={i} type="application/ld+json" dangerouslySetInnerHTML={{ __html: s }} />
+        ))}
+        {(noindex || !site?.indexable)
+          ? <meta name="robots" content={site?.indexable ? "noindex, follow" : "noindex, nofollow"} />
+          : <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />}
         {/* 分享預覽：網址一律用設定的正式網址（不信任請求的 Host） */}
         <meta property="og:site_name" content="PinTT" />
         <meta property="og:title" content={title.replace(/ · PinTT$/, "")} />
@@ -84,18 +113,39 @@ export default function Layout({
         <meta property="og:description" content={desc} />
         {base && <meta property="og:url" content={base + (meta?.path ?? "/")} />}
         {ogImage && <meta property="og:image" content={ogImage} />}
+        {meta?.publishedTime && <meta property="article:published_time" content={meta.publishedTime} />}
+        {meta?.modifiedTime && <meta property="article:modified_time" content={meta.modifiedTime} />}
+        {meta?.section && <meta property="article:section" content={meta.section} />}
         <meta name="twitter:card" content={meta?.image ? "summary_large_image" : "summary"} />
         <meta name="theme-color" content="#d70000" />
       </Head>
       <a href="#content" className="sr-only">跳到主要內容</a>
-      <div className="notice-bar" role="note">
+      <header className="header">
         <div className="wrap">
-          <span>PinTT 是非營利、無廣告的學習、測試用專案{srcOk && <>，程式碼公開在 <a href={src} rel="noopener noreferrer">GitHub</a></>}</span>
-          <span className="nb-hide">本站公開頁面只收錄 30 天內的 PTT 熱門文章</span>
-          <span>ID 經過匿名處理，文章與推文著作權屬原作者，可<Link href="/request" rel="nofollow">申請刪除或遮蔽</Link></span>
+          <Link href="/" className="logo-chip" aria-label="PinTT 首頁"><Logo cell={4} /></Link>
+          <nav className="nav" aria-label="看板" ref={navRef}>
+            <Link href="/" className={!activeBoard && !/^\/memes?(\/|$)/.test(pathname) ? "on" : ""}>熱門</Link>
+            {site?.memes && <Link href="/memes" className={/^\/memes?(\/|$)/.test(pathname) ? "on" : ""}>梗圖</Link>}
+            {list.map((b) => (
+              <Link key={b.name} href={`/b/${b.name}`} className={activeBoard === b.name ? "on" : ""}>{b.title}</Link>
+            ))}
+          </nav>
+          <div className="header-right">
+            <Link href={activeBoard ? `/search?board=${encodeURIComponent(activeBoard)}` : "/search"} rel="nofollow" className="btn icon-btn" aria-label="搜尋文章" title="搜尋文章">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></svg>
+              <span className="hide-sm">搜尋</span>
+            </Link>
+            <Link href="/boards" className="btn icon-btn" aria-label="所有看板" title="所有看板">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></svg>
+              <span className="hide-sm">所有看板</span>
+            </Link>
+            <button type="button" className="btn bbs-btn" onClick={toggle} aria-pressed={bbs}>
+              <span className="switch" aria-hidden="true" /><span>BBS<span className="hide-sm"> 風格</span></span>
+            </button>
+            <MemberLinks />
+          </div>
         </div>
-        <button type="button" className="nb-close" aria-label="關閉這則說明" title="關閉（之後不再顯示，完整說明在「關於」頁）" onClick={closeNotice}>×</button>
-      </div>
+      </header>
       {ticker && ticker.length > 0 && (
         <div className="ticker" aria-label="動態看板">
           <div className="ticker-track">
@@ -107,41 +157,30 @@ export default function Layout({
           </div>
         </div>
       )}
-      <header className="header">
-        <div className="wrap">
-          <Link href="/" className="logo-chip" aria-label="PinTT 首頁"><Logo cell={4} /></Link>
-          <nav className="nav" aria-label="看板" ref={navRef}>
-            <Link href="/" className={!activeBoard ? "on" : ""}>熱門</Link>
-            {list.map((b) => (
-              <Link key={b.name} href={`/b/${b.name}`} className={activeBoard === b.name ? "on" : ""}>{b.title}</Link>
-            ))}
-          </nav>
-          <div className="header-right">
-            <Link href="/boards" className="btn" aria-label="所有看板">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></svg>
-              <span className="hide-sm">所有看板</span>
-            </Link>
-            <button type="button" className="btn" onClick={toggle} aria-pressed={bbs}>
-              <span className="switch" aria-hidden="true" />BBS 風格
-            </button>
-            <MemberLinks />
-          </div>
-        </div>
-      </header>
       <div id="content">{children}</div>
       <LightboxHost />
       <footer className="footer">
         <div className="wrap">
           <span>PinTT · pintt.cc · 文章內容版權屬原作者</span>
           <span className="sp" />
+          {/* 瀏覽器能直接安裝就跳出安裝視窗，不能的話看說明；已經從主畫面開啟時不顯示 */}
+          <Link href="/about#install" className="install-link" onClick={(e) => { if (promptInstall()) e.preventDefault(); }}>加到主畫面</Link>
           <Link href="/about">關於</Link>
           <Link href="/about#terms">服務條款</Link>
           <Link href="/request" rel="nofollow">申請刪除</Link>
           <Link href="/about#privacy">隱私權政策</Link>
           {site?.source_url && /^https:\/\//.test(site.source_url) && <a href={site.source_url} rel="noopener noreferrer">原始碼</a>}
-          <a href="mailto:support@pintt.cc">support@pintt.cc</a>
+          <SupportMail />
         </div>
       </footer>
     </div>
   );
+}
+
+/**
+ * 客服信箱連結。email_off：請 Cloudflare 不要改寫這個信箱；它的「電子郵件位址混淆」會在頁面多載一支解碼程式
+ * （首頁的關鍵載入路徑因此多等約 1 秒）
+ */
+export function SupportMail() {
+  return <span dangerouslySetInnerHTML={{ __html: '<!--email_off--><a href="mailto:support@pintt.cc">support@pintt.cc</a><!--/email_off-->' }} />;
 }

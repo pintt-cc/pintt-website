@@ -17,7 +17,20 @@ pub async fn call(socket: &str, req: &Request, wait: Duration) -> Result<Respons
         Ok::<_, anyhow::Error>(serde_json::from_str::<Response>(out.trim())?)
     };
     match timeout(wait, fut).await.map_err(|_| anyhow!("維運代理逾時"))?? {
-        Response::Error { message } => Err(anyhow!(message)),
+        Response::Error { message } => Err(anyhow::Error::new(Refused(message))),
         r => Ok(r),
     }
 }
+
+/// 代理有回應，而且回的是錯誤（拒絕或執行失敗）。和「連不到、逾時、回應讀不完」分開：
+/// 後者不知道代理到底做了沒有。
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}

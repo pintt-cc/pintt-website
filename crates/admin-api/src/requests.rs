@@ -2,6 +2,7 @@
 //!
 //! - 立即處理的案件在申請人驗證 Email 時已生效（status = applied）：通過 = 維持；駁回 = 還原。
 //! - 審核處理的案件（pending）：通過才套用；有留 Email 的由會員服務寄通過通知（後台看不到 Email）。
+//! - 通過後把下架的文章排入 IndexNow 移除通知（請搜尋引擎重抓、看到 404 就移除）；還沒通過的不通知。
 //! - 已通過的案件可以撤銷（還原這個案件改的部分）。
 //! 證明圖片在這裡解密後直接回傳（每次檢視都寫稽核紀錄）。
 //! 套用／還原都由資料庫函式 requests.apply／requests.revert 執行，和會員服務走同一套邏輯。
@@ -41,7 +42,7 @@ pub async fn list(State(state): State<AppState>, me: Admin, Query(q): Query<List
                  c.decided_at, c.decision_note, u.username AS decided_by,
                  b.name AS board, a.ptt_id, coalesce(a.title, a.index_title) AS title, a.state::text AS article_state,
                  a.public_hidden,
-                 (SELECT count(*) FROM archive.pushes p WHERE c.applied_rule_id IS NOT NULL AND p.mask_rule_id = c.applied_rule_id) AS masked_count
+                 (SELECT count(*) FROM archive.pushes p WHERE p.mask_rule_id = c.applied_rule_id) AS masked_count
             FROM requests.cases c
             LEFT JOIN admin.users u ON u.id = c.decided_by
             LEFT JOIN archive.articles a ON a.id = c.article_id
@@ -113,6 +114,7 @@ pub async fn decide(
         return Err(ApiError::BadRequest("附註最多 1000 字"));
     }
     let mut tx = state.pool.begin().await?;
+    sqlx::query("SELECT requests.lock_effects()").execute(&mut *tx).await?;
     let row = sqlx::query("SELECT status, has_email FROM requests.cases WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -154,6 +156,11 @@ pub async fn decide(
     .await?;
     if !notify {
         sqlx::query("UPDATE requests.cases SET email_enc = NULL WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    }
+    match new_status {
+        "approved" => { sqlx::query("SELECT requests.queue_removal_notice($1)").bind(id).execute(&mut *tx).await?; }
+        "reverted" => { sqlx::query("SELECT requests.cancel_removal_notice($1)").bind(id).execute(&mut *tx).await?; }
+        _ => {}
     }
     audit::log(&mut *tx, &me.actor(), &format!("request_{}", req.action), Some("request"), Some(id.to_string()),
         json!({ "from": status, "to": new_status, "note": note })).await?;

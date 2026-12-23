@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { useRouter } from "next/router";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Simple from "@/components/Simple";
+import { SupportMail } from "@/components/Layout";
 import Turnstile from "@/components/Turnstile";
 import { m } from "@/lib/member";
 
@@ -46,6 +47,73 @@ function readProof(file: File): Promise<ProofFile> {
   });
 }
 
+/** 上傳證明圖片的視窗：點一下選檔案、拖曳圖片進來，或直接貼上剪貼簿裡的截圖（Ctrl+V／⌘V，或按「從剪貼簿貼上」） */
+function ProofDialog({ left, onFiles, onClose }: { left: number; onFiles: (f: File[]) => Promise<string>; onClose: () => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const [drag, setDrag] = useState(false);
+  const [msg, setMsg] = useState("");
+  const take = useCallback(async (files: File[]) => {
+    const imgs = files.filter((f) => f.type.startsWith("image/"));
+    if (imgs.length === 0) return setMsg("沒有找到圖片。請先截圖或複製一張圖片，再貼上。");
+    setMsg("");
+    const e = await onFiles(imgs);
+    if (e) setMsg(e); else onClose();
+  }, [onFiles, onClose]);
+  useEffect(() => {
+    box.current?.focus();
+    const onPaste = (e: ClipboardEvent) => {
+      const files = Array.from(e.clipboardData?.files ?? []);
+      e.preventDefault();
+      take(files);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("paste", onPaste);
+    window.addEventListener("keydown", onKey);
+    return () => { window.removeEventListener("paste", onPaste); window.removeEventListener("keydown", onKey); };
+  }, [take, onClose]);
+  const canRead = typeof navigator !== "undefined" && !!navigator.clipboard && "read" in navigator.clipboard;
+  const readClipboard = async () => {
+    setMsg("");
+    try {
+      const items = await navigator.clipboard.read();
+      const files: File[] = [];
+      for (const it of items) {
+        const type = it.types.find((t) => t.startsWith("image/"));
+        if (type) {
+          const blob = await it.getType(type);
+          files.push(new File([blob], `貼上的圖片.${type.split("/")[1]}`, { type }));
+        }
+      }
+      take(files);
+    } catch {
+      setMsg("瀏覽器不允許讀取剪貼簿，請改按 Ctrl+V（Mac 是 ⌘V）貼上，或點上面選擇檔案。");
+    }
+  };
+  return (
+    <div className="dlg-back" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="dlg" role="dialog" aria-modal="true" aria-label="上傳證明圖片" ref={box} tabIndex={-1}>
+        <div className="dlg-head">
+          <strong>上傳證明圖片</strong>
+          <span className="muted small">還可以加 {left} 張</span>
+          <button type="button" className="nb-close" aria-label="關閉" onClick={onClose}>×</button>
+        </div>
+        <button type="button" className={"drop" + (drag ? " on" : "")} onClick={() => input.current?.click()}
+                onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)}
+                onDrop={(e) => { e.preventDefault(); setDrag(false); take(Array.from(e.dataTransfer.files)); }}>
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="9" cy="9" r="2" /><path d="m21 15-5-5L5 21" /></svg>
+          <strong>點這裡選擇圖片</strong>
+          <span className="muted small">也可以把圖片拖曳進來，或直接按 Ctrl+V（Mac 是 ⌘V）貼上剪貼簿裡的截圖</span>
+        </button>
+        <input ref={input} type="file" accept={ACCEPT.join(",")} multiple style={{ display: "none" }}
+               onChange={(e) => { const f = Array.from(e.target.files ?? []); e.target.value = ""; take(f); }} />
+        {canRead && <button type="button" className="btn" onClick={readClipboard}>📋 從剪貼簿貼上</button>}
+        {msg && <p className="error" role="alert" style={{ margin: 0 }}>{msg}</p>}
+      </div>
+    </div>
+  );
+}
+
 function Choice({ on, onPick, title, desc, name }: { on: boolean; onPick: () => void; title: string; desc: string; name: string }) {
   return (
     <label className={`choice${on ? " on" : ""}`}>
@@ -63,6 +131,7 @@ export default function RequestPage() {
   const [f, setF] = useState({ url: "", ptt_user: "", relation: "", reason_code: "", reason: "", email: "" });
   const [proofs, setProofs] = useState<ProofFile[]>([]);
   const [token, setToken] = useState("");
+  const [resetCount, setResetCount] = useState(0);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<{ id: number; status: string } | null>(null);
@@ -83,22 +152,23 @@ export default function RequestPage() {
   const onToken = useCallback((t: string) => setToken(t), []);
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => setF({ ...f, [k]: e.target.value });
 
-  const addProofs = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = "";
-    setErr("");
-    if (proofs.length + files.length > MAX_PROOFS) return setErr(`證明圖片最多 ${MAX_PROOFS} 張`);
+  const [picking, setPicking] = useState(false);
+  // 加入證明圖片；回傳錯誤訊息（空字串表示成功，視窗就關掉），錯誤顯示在視窗裡
+  const addProofs = useCallback(async (files: File[]): Promise<string> => {
+    if (proofs.length + files.length > MAX_PROOFS) return `證明圖片最多 ${MAX_PROOFS} 張，還可以加 ${MAX_PROOFS - proofs.length} 張`;
     const bad = files.find((x) => !ACCEPT.includes(x.type));
-    if (bad) return setErr(`「${bad.name}」不是 PNG、JPEG、WebP 或 GIF 圖片`);
+    if (bad) return `「${bad.name}」不是 PNG、JPEG、WebP 或 GIF 圖片`;
     const big = files.find((x) => x.size > MAX_BYTES);
-    if (big) return setErr(`「${big.name}」超過 5 MB`);
+    if (big) return `「${big.name}」超過 5 MB`;
     try {
       const read = await Promise.all(files.map(readProof));
       setProofs((p) => [...p, ...read].slice(0, MAX_PROOFS));
     } catch (e: any) {
-      setErr(e.message);
+      return e.message;
     }
-  };
+    return "";
+  }, [proofs.length]);
+  const closePicker = useCallback(() => setPicking(false), []);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -120,6 +190,8 @@ export default function RequestPage() {
     } catch (e: any) {
       setErr(e.message);
     } finally {
+      setToken("");
+      setResetCount((n) => n + 1);
       setBusy(false);
     }
   };
@@ -145,7 +217,7 @@ export default function RequestPage() {
     <Simple title="申請刪除／遮蔽">
       <h1>申請刪除／遮蔽</h1>
       <p className="muted">原作者或當事人可以申請把內容從 PinTT 移除。PinTT 只是 PTT 的閱讀介面，PTT 上的原文不受影響。</p>
-      {cfg && !instantOk && !reviewOk ? <p className="error">線上申請暫停中，請寄信到 <a href="mailto:support@pintt.cc">support@pintt.cc</a>。</p> : (
+      {cfg && !instantOk && !reviewOk ? <p className="error">線上申請暫停中，請寄信到 <SupportMail />。</p> : (
         <form onSubmit={submit}>
           <h2>要申請什麼？</h2>
           <div className="choices">
@@ -194,11 +266,9 @@ export default function RequestPage() {
             </div>
           )}
           {proofs.length < MAX_PROOFS && (
-            <label className="btn" style={{ display: "inline-flex", color: "var(--text)" }}>
-              ＋ 選擇圖片
-              <input type="file" accept={ACCEPT.join(",")} multiple onChange={addProofs} style={{ display: "none" }} />
-            </label>
+            <button type="button" className="btn" style={{ alignSelf: "flex-start" }} onClick={() => setPicking(true)}>＋ 上傳圖片</button>
           )}
+          {picking && <ProofDialog left={MAX_PROOFS - proofs.length} onFiles={addProofs} onClose={closePicker} />}
 
           <h2>處理方式</h2>
           <div className="choices">
@@ -214,10 +284,10 @@ export default function RequestPage() {
             </label>
             <p className="muted small" style={{ marginTop: -6 }}>Email 只用來寄確認信或審核結果，寄出後就刪除。</p>
           </>)}
-          {cfg && <Turnstile siteKey={cfg.turnstile_site_key} onToken={onToken} />}
+          {cfg && <Turnstile siteKey={cfg.turnstile_site_key} onToken={onToken} resetCount={resetCount} />}
           {err && <p className="error">{err}</p>}
           <button className="btn primary" disabled={busy || !cfg || proofs.length === 0 || (!!cfg.turnstile_site_key && !token)}>{busy ? "送出中…" : "送出申請"}</button>
-          <p className="muted small">也可以寄信到 <a href="mailto:support@pintt.cc">support@pintt.cc</a>，附上文章連結與申請原因。</p>
+          <p className="muted small">也可以寄信到 <SupportMail />，附上文章連結與申請原因。</p>
         </form>
       )}
     </Simple>

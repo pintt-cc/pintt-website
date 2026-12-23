@@ -81,8 +81,22 @@ ssh root@<正式機> 'cd /root/pintt/pintt-mirror && docker compose run --rm adm
 ```
 
 `ship.sh` 做的事：在建置機 `docker compose build` → 把 `compose.yaml`、`db/`、`scripts/` 同步過去 →
-`docker save | gzip | ssh … docker load` 傳映像檔 → 正式機 `docker compose up -d --no-build`（資料庫遷移會自動先跑）。
+`docker save | gzip | ssh … docker load` 傳映像檔 → 正式機 `docker compose up -d --no-build`（資料庫遷移會自動先跑）
+→ `scripts/release.sh tag <commit>` 把這版另外標上 commit 編號，每個服務保留最近 3 版。
 不會動到正式機的 `.env` 與 `secrets/`。
+
+### 回退到舊版
+
+執行中的永遠是 `:dev` 標籤，舊版以 commit 編號留著。在正式機的專案目錄：
+
+```sh
+scripts/release.sh list                       # 每個服務留著哪些版本（★ = 執行中）與最近的部署
+scripts/release.sh rollback 268023a crawler   # 只把 crawler 切回 268023a
+scripts/release.sh rollback 268023a           # 所有留著這版的服務都切回去
+```
+
+資料庫遷移只會往前，回退不會還原資料庫。新版只是加欄位、加表時，舊版通常照常運作；
+如果遷移刪除或改名了欄位，舊版會出錯，請修正後重新部署，不要回退。
 
 用一般帳號登入正式機（需要 sudo）時：`PINTT_SUDO="sudo -n" scripts/ship.sh user@<正式機>`。
 正式機目錄不同時設 `PINTT_DIR`。
@@ -141,9 +155,33 @@ ssh root@<正式機> 'cd /root/pintt/pintt-mirror && docker compose run --rm adm
 
 ## 備份與還原
 
-- 後台「儲存與備份」：每日資料庫備份（本機或 R2）、異地備份（WebDAV，例如 Koofr）。全部以 `secrets/backup_key` 加密。
-- **`secrets/backup_key` 一定要另外離線保存**（例如印出來或存在密碼管理器）；沒有它，所有備份都解不開。
-- 還原指令寫在後台「儲存與備份」頁各區塊的「怎麼還原」。
+- `archive.keep_days` 預設為 0，一般文章保留在伺服器。設定為正數時，超過該發文天數的一般文章會搬到冷儲存。
+  補回的舊文照常搬到 `archive/`；有權限的會員可搜尋並排隊取回。冷儲存上的舊文只有一份（要更安全請自行備份 WebDAV 空間）。
+  若需將 backup 退到 `72ff396` 之前，先將 `archive.keep_days` 設為 `3650`，以免啟動舊版後按預設 30 天搬走一般文章。
+- 備份全部以 `secrets/backup_key` 加密：
+  - **完整備份**（每天 `backup.hour`）：整個資料庫（包括伺服器上保留的文章與推文），直接上傳冷儲存（保留 `offsite.keep` 份），
+    上傳失敗才暫存本機並通知。
+  - **網站資料備份**：不含文章、推文、版本、快照、連結、圖片紀錄。本機每天一份（保留 `backup.keep` 份）；
+    冷儲存每小時一份（保留 `backup.site_offsite_keep` 份）。資料庫壞了但硬碟還在時，用它讓網站先回來。
+### 還原順序
+
+1. 準備原版的 `secrets/` 與相容版本的 Compose 設定。另存異地副本，任何新增或更換後都要同步更新。
+   - `backup_key` 用於備份，`ip_key` 用於封存的 IP 資料。
+   - `member_key`、`totp_key` 用於會員和後台的既有驗證資料，`secrets_key` 用於資料庫裡的服務憑證。
+   - 資料庫服務需要 `db_owner_pw`、`db_crawler_pw`、`db_public_pw`、`db_imager_pw`、`db_admin_pw`、
+     `db_notifier_pw`、`db_member_pw`、`db_backup_pw`、`db_seo_pw`。正式入口另備 `admin_tls_crt`、`admin_tls_key`、`tunnel_token`。
+2. 在隔離主機準備空資料庫，先跑初始化以建立所需角色。解開最新成功的完整備份成暫存檔，確認解包命令成功。
+   使用與備份相容的 `pg_restore --exit-on-error --single-transaction`。若初始化順帶建立過資料表，依後台還原指令在隔離庫先清除衝突的 schema。
+   解包或還原失敗時保留備份與錯誤紀錄，停止後續啟動。
+3. 驗證公開與會員讀取、近期文章、備份紀錄及冷儲存文章和索引後，才規劃正式切換。寫入正式庫以前，先停掉網站入口以及會查詢或寫入資料的 PinTT 服務，
+   包括 crawler、imager、backup、notifier、seo、admin-api、member-api、public-api，並另存當前正式庫以便回復。
+4. 正式庫同樣使用 `pg_restore --exit-on-error --single-transaction`，確認成功後才套用後續遷移、啟動服務。
+   核對網站、會員登入、冷儲存還原與備份排程，再移除暫存的解包檔。
+
+索引段遺失時使用 `backup rebuild-archive-index`。有文章包缺失或截斷時，預設保留原索引並結束。
+若需先救回可讀的文章，執行 `backup rebuild-archive-index --allow-missing`。它會重建可讀的包，保留仍指向不可讀包的索引，列出待修復的包並以非零結束碼回報不完整。找回缺包後，再用預設方式重建。
+主機整台不見、只剩冷儲存檔案時，可用 `backup decrypt-archive` 離線取出舊文。
+實際備份名稱與解包指令可查後台「儲存與備份」的「怎麼還原」。
 
 ## 某些圖床連不上：代抓服務（pintt-catch）
 

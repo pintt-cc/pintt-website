@@ -4,4 +4,6 @@ pub mod board_names;
 pub mod crypto;
 pub mod notify;
 pub mod ptt_text;
+pub mod search;
 pub mod settings;
+pub mod topic_key;

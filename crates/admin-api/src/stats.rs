@@ -68,8 +68,85 @@ pub async fn overview(State(state): State<AppState>, me: Admin) -> ApiResult<Jso
     let schema: Option<String> =
         sqlx::query_scalar("SELECT max(version) FROM meta.schema_migrations").fetch_one(p).await?;
 
+    // 頁面統計（最近 14 天，台灣時間）與文章頁每天的不重複訪客（瀏覽紀錄的 IP 雜湊，排除機器）
+    let traffic: Vec<Value> = sqlx::query(
+        r"SELECT day::text AS day, kind, key, n FROM ops.page_counts
+           WHERE day >= (now() AT TIME ZONE 'Asia/Taipei')::date - 13 ORDER BY day, kind, n DESC",
+    )
+    .fetch_all(p)
+    .await?
+    .into_iter()
+    .map(|r| json!([r.get::<String, _>("day"), r.get::<String, _>("kind"), r.get::<String, _>("key"), r.get::<i64, _>("n")]))
+    .collect();
+    let visitors: Vec<Value> = sqlx::query(
+        r"SELECT (at AT TIME ZONE 'Asia/Taipei')::date::text AS day, count(DISTINCT ip_hash) AS uv, count(*) AS pv
+            FROM ops.pageviews
+           WHERE at >= now() - interval '14 days'
+             AND coalesce(user_agent, '') !~* '(bot|crawl|spider|slurp|headless|lighthouse|preview|facebookexternalhit|curl/|wget|python|go-http|java/|okhttp)'
+             AND coalesce(user_agent, '') <> ''
+           GROUP BY 1 ORDER BY 1",
+    )
+    .fetch_all(p)
+    .await?
+    .into_iter()
+    .map(|r| json!([r.get::<String, _>("day"), r.get::<i64, _>("uv"), r.get::<i64, _>("pv")]))
+    .collect();
+
+    // 補舊文進度：每個看板翻到第幾頁、排入幾篇、已補幾篇
+    let backfill: Vec<Value> = sqlx::query(
+        r"SELECT b.name, bb.next_page, bb.pages_read, bb.queued, bb.updated_at, bb.done_at,
+                 coalesce(x.done, 0) AS done, coalesce(x.pending, 0) AS pending, coalesce(x.gone, 0) AS gone
+            FROM archive.backfill_boards bb
+            JOIN archive.boards b ON b.id = bb.board_id
+            LEFT JOIN (SELECT board_id,
+                              count(*) FILTER (WHERE captured_at IS NOT NULL) AS done,
+                              count(*) FILTER (WHERE captured_at IS NULL AND backfill_retry_at IS DISTINCT FROM 'infinity') AS pending,
+                              count(*) FILTER (WHERE captured_at IS NULL AND backfill_retry_at = 'infinity') AS gone
+                         FROM archive.articles WHERE backfill_at IS NOT NULL GROUP BY board_id) x ON x.board_id = bb.board_id
+           WHERE bb.pages_read > 0
+           ORDER BY bb.done_at IS NULL DESC, bb.pages_read DESC, b.name
+           LIMIT 30",
+    )
+    .fetch_all(p)
+    .await?
+    .into_iter()
+    .map(|r| {
+        json!({
+            "board": r.get::<String, _>("name"),
+            "next_page": r.get::<Option<i32>, _>("next_page"),
+            "pages_read": r.get::<i32, _>("pages_read"),
+            "queued": r.get::<i32, _>("queued"),
+            "done": r.get::<i64, _>("done"),
+            "pending": r.get::<i64, _>("pending"),
+            "gone": r.get::<i64, _>("gone"),
+            "updated_at": r.get::<DateTime<Utc>, _>("updated_at"),
+            "done_at": r.get::<Option<DateTime<Utc>>, _>("done_at"),
+        })
+    })
+    .collect();
+
+    // 補舊文：來源、推文不完整、已回收／已刪文
+    let t = sqlx::query(
+        r"SELECT count(*) FILTER (WHERE captured_at IS NOT NULL AND source = 'pttweb') AS pttweb,
+                 count(*) FILTER (WHERE captured_at IS NOT NULL AND source = 'ptt') AS ptt,
+                 count(*) FILTER (WHERE pushes_partial) AS partial,
+                 count(*) FILTER (WHERE captured_at IS NOT NULL AND ptt_delete_reason = 'expired') AS recycled,
+                 count(*) FILTER (WHERE captured_at IS NOT NULL AND state = 'deleted') AS deleted
+            FROM archive.articles WHERE backfill_at IS NOT NULL",
+    )
+    .fetch_one(p)
+    .await?;
+    let backfill_totals = json!({
+        "pttweb": t.get::<i64, _>("pttweb"), "ptt": t.get::<i64, _>("ptt"), "partial": t.get::<i64, _>("partial"),
+        "recycled": t.get::<i64, _>("recycled"), "deleted": t.get::<i64, _>("deleted"),
+    });
+
     Ok(Json(json!({
         "generated_at": Utc::now(),
+        "backfill": backfill,
+        "backfill_totals": backfill_totals,
+        "traffic": traffic,
+        "visitors": visitors,
         "articles": states,
         "boards": boards,
         "crawl": {

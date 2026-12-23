@@ -29,6 +29,7 @@ impl Profile {
     /// 一般版（網站設定 imager.std.*）
     pub fn standard(s: &pintt_common::settings::Settings) -> Profile {
         Profile {
+            max_bytes: Some(s.int("imager.std.max_kb") as usize * 1024),
             compress_over: s.int("imager.std.compress_over_kb") as usize * 1024,
             max_edge: s.int("imager.std.max_edge") as u32,
             quality: s.int("imager.std.quality") as f32,
@@ -157,6 +158,18 @@ pub struct Output {
     pub compressed: bool,
 }
 
+/// 壓縮後（降品質、縮尺寸都試過）仍超過設定的上限：不備份，標成「太大」
+#[derive(Debug)]
+pub struct OverCap;
+
+impl std::fmt::Display for OverCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("壓縮後仍超過上限")
+    }
+}
+
+impl std::error::Error for OverCap {}
+
 fn limits() -> Limits {
     let mut l = Limits::default();
     l.max_image_width = Some(20_000);
@@ -201,7 +214,7 @@ pub fn process(input: &[u8], kind: Kind, p: &Profile) -> Result<Output> {
         return match encode_animated_gif(input, p.gif_quality, p.gif_edge) {
             Ok(out) if out.bytes.len() < input.len() && fits(out.bytes.len()) => Ok(out),
             _ if fits(input.len()) => keep(),
-            _ => bail!("動圖超過上限"),
+            _ => Err(OverCap.into()),
         };
     }
     // 有硬上限時，逐步降低品質與尺寸直到符合
@@ -219,7 +232,7 @@ pub fn process(input: &[u8], kind: Kind, p: &Profile) -> Result<Output> {
         q = (q - 10.0).max(50.0);
         edge = edge * 3 / 4;
     }
-    bail!("壓不到上限")
+    Err(OverCap.into())
 }
 
 fn encode_static(input: &[u8], kind: Kind, max_edge: u32, quality: f32) -> Result<Output> {
@@ -230,6 +243,10 @@ fn encode_static(input: &[u8], kind: Kind, max_edge: u32, quality: f32) -> Resul
     if img.width().max(img.height()) > max_edge {
         img = img.resize(max_edge, max_edge, image::imageops::FilterType::Lanczos3);
     }
+    webp_out(&img, quality)
+}
+
+fn webp_out(img: &DynamicImage, quality: f32) -> Result<Output> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let enc = webp::Encoder::from_rgba(rgba.as_raw(), w, h);
@@ -243,8 +260,106 @@ fn encode_static(input: &[u8], kind: Kind, max_edge: u32, quality: f32) -> Resul
     Ok(Output { bytes: mem.to_vec(), kind: Kind::WebP, width: w, height: h, compressed: true })
 }
 
+/// 卡片縮圖的短邊與長邊上限（卡片的格子最寬約 400 CSS px，2 倍螢幕約 800 px；和 imgur 的 640px 縮小版差不多）
+pub const THUMB_SHORT: u32 = 480;
+pub const THUMB_LONG: u32 = 960;
+const THUMB_QUALITY: f32 = 72.0;
+/// 超過這個長寬比的圖先從中間裁掉多的部分：卡片用 object-fit: cover 置中裁切，所有格子都比 5:2 方正，
+/// 所以看起來和原圖一樣，但長條漫畫、長截圖不會縮成細細一條
+const THUMB_MAX_RATIO: (u32, u32) = (5, 2);
+
+/// 首頁卡片用的縮圖（WebP）。CPU 密集，請在 spawn_blocking 裡呼叫。
+pub fn thumb(input: &[u8], kind: Kind) -> Result<Output> {
+    let mut dec = reader(input, kind).into_decoder()?;
+    let orientation = dec.orientation()?;
+    let mut img = DynamicImage::from_decoder(dec)?;
+    img.apply_orientation(orientation);
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        bail!("圖片是空的");
+    }
+    let max_long = w.min(h).saturating_mul(THUMB_MAX_RATIO.0) / THUMB_MAX_RATIO.1;
+    if w > max_long {
+        img = img.crop_imm((w - max_long) / 2, 0, max_long, h);
+    } else if h > max_long {
+        img = img.crop_imm(0, (h - max_long) / 2, w, max_long);
+    }
+    let (w, h) = (img.width(), img.height());
+    let scale = (f64::from(THUMB_SHORT) / f64::from(w.min(h))).min(f64::from(THUMB_LONG) / f64::from(w.max(h)));
+    if scale < 1.0 {
+        let nw = ((f64::from(w) * scale).round() as u32).max(1);
+        let nh = ((f64::from(h) * scale).round() as u32).max(1);
+        img = img.resize_exact(nw, nh, image::imageops::FilterType::CatmullRom);
+    }
+    webp_out(&img, THUMB_QUALITY)
+}
+
+/// 動圖抽幾格拼成一張（3 欄、由左到右、由上到下），給 AI 讀每一格的字幕。只有一格就回 None。
+/// 邊解碼邊縮小、最多同時留 2×SHEET 格：留滿了就丟掉一半、間隔加倍，所以長動圖也不會吃掉大量記憶體。
+const SHEET: usize = 6;
+const SHEET_EDGE: u32 = 400;
+
+pub fn sheet(input: &[u8], kind: Kind) -> Result<Option<(Output, usize)>> {
+    let frames = match kind {
+        Kind::Gif => {
+            let mut d = image::codecs::gif::GifDecoder::new(Cursor::new(input))?;
+            d.set_limits(limits())?;
+            let (w, h) = d.dimensions();
+            if u64::from(w) * u64::from(h) * 12 > limits().max_alloc.unwrap() {
+                bail!("GIF 畫布超過記憶體上限");
+            }
+            d.into_frames()
+        }
+        Kind::WebP => {
+            let mut d = image::codecs::webp::WebPDecoder::new(Cursor::new(input))?;
+            d.set_limits(limits())?;
+            if !d.has_animation() {
+                return Ok(None);
+            }
+            d.into_frames()
+        }
+        _ => return Ok(None),
+    };
+    let (mut kept, mut step): (Vec<DynamicImage>, usize) = (Vec::new(), 1);
+    for (i, f) in frames.take(MAX_GIF_FRAMES * 2).enumerate() {
+        // 後段損壞的動圖：用已經解出來的
+        let Ok(f) = f else { break };
+        if i % step != 0 {
+            continue;
+        }
+        if kept.len() == SHEET * 2 {
+            let mut k = 0;
+            kept.retain(|_| { k += 1; k % 2 == 1 });
+            step *= 2;
+            if i % step != 0 {
+                continue;
+            }
+        }
+        kept.push(DynamicImage::ImageRgba8(f.into_buffer()).thumbnail(SHEET_EDGE, SHEET_EDGE));
+    }
+    if kept.len() < 2 {
+        return Ok(None);
+    }
+    let n = kept.len().min(SHEET);
+    let pick: Vec<&DynamicImage> = (0..n).map(|i| &kept[i * (kept.len() - 1) / (n - 1)]).collect();
+    let (w, h) = (pick[0].width(), pick[0].height());
+    let cols = n.min(3) as u32;
+    let mut out = image::RgbaImage::from_pixel(cols * w, (n as u32).div_ceil(cols) * h, image::Rgba([255, 255, 255, 255]));
+    for (i, f) in pick.iter().enumerate() {
+        image::imageops::overlay(&mut out, &f.to_rgba8(), i64::from(i as u32 % cols * w), i64::from(i as u32 / cols * h));
+    }
+    Ok(Some((webp_out(&DynamicImage::ImageRgba8(out), 80.0)?, n)))
+}
+
 fn is_animated_gif(input: &[u8]) -> Result<bool> {
-    let dec = image::codecs::gif::GifDecoder::new(Cursor::new(input))?;
+    let mut dec = image::codecs::gif::GifDecoder::new(Cursor::new(input))?;
+    dec.set_limits(limits())?;
+    // GIF 解碼器在第一格就會保留整張畫布。畫布、當前格和合成結果需要同時容納。
+    let (w, h) = dec.dimensions();
+    if u64::from(w) * u64::from(h) * 12 > limits().max_alloc.unwrap() {
+        bail!("GIF 畫布超過記憶體上限");
+    }
+    // 第二格即使損壞也屬於動圖，讓轉檔失敗時的原檔保留／大小上限規則接手。
     Ok(dec.into_frames().take(2).count() > 1)
 }
 
@@ -374,6 +489,23 @@ mod tests {
     }
 
     #[test]
+    fn thumb_sizes() {
+        let make = |w: u32, h: u32| png(&image::GrayImage::from_fn(w, h, |x, y| image::Luma([((x + y) % 256) as u8])));
+        // 一般照片：短邊縮到 480
+        let t = thumb(&make(1600, 1200), Kind::Png).unwrap();
+        assert_eq!((t.kind, t.width, t.height), (Kind::WebP, 640, 480));
+        // 長條漫畫：先從中間裁到 5:2，再縮
+        let t = thumb(&make(800, 6000), Kind::Png).unwrap();
+        assert_eq!((t.width, t.height), (384, 960));
+        // 寬景：同樣處理
+        let t = thumb(&make(5000, 500), Kind::Png).unwrap();
+        assert_eq!((t.width, t.height), (960, 384));
+        // 本來就小的不放大
+        let t = thumb(&make(300, 200), Kind::Png).unwrap();
+        assert_eq!((t.width, t.height), (300, 200));
+    }
+
+    #[test]
     fn near_duplicates() {
         // 漸層底圖
         let base = image::GrayImage::from_fn(200, 120, |x, y| image::Luma([((x + y) % 256) as u8]));
@@ -447,6 +579,45 @@ mod tests {
         let out = process(&v, Kind::Png, &HIGH).unwrap();
         assert!(out.bytes.len() <= 5 * 1024 * 1024);
         assert_eq!(out.kind, Kind::WebP);
+    }
+
+    #[test]
+    fn over_the_cap_after_compression_is_over_cap() {
+        // 雜訊圖：上限設得比任何壓縮結果都小
+        let mut rng = fastrand::Rng::with_seed(11);
+        let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(800, 600, |_, _| Rgb([rng.u8(..), rng.u8(..), rng.u8(..)]));
+        let mut v = Vec::new();
+        DynamicImage::ImageRgb8(img).write_to(&mut Cursor::new(&mut v), ImageFormat::Png).unwrap();
+        let tiny = Profile { max_bytes: Some(1024), ..STANDARD };
+        let Err(err) = process(&v, Kind::Png, &tiny) else { panic!("應該超過上限") };
+        assert!(err.downcast_ref::<OverCap>().is_some(), "{err}");
+        // 原檔很大但壓縮後在上限內：照樣備份
+        let roomy = Profile { max_bytes: Some(v.len() / 2), ..STANDARD };
+        assert!(process(&v, Kind::Png, &roomy).unwrap().bytes.len() <= v.len() / 2);
+    }
+
+    #[test]
+    fn rejects_large_gif_canvas_before_frames() {
+        let mut data = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut data);
+            for _ in 0..2 {
+                enc.encode_frame(image::Frame::new(image::RgbaImage::new(1, 1))).unwrap();
+            }
+        }
+        assert!(is_animated_gif(&data).unwrap());
+        let truncated = &data[..data.len() - 4];
+        let mut frames = image::codecs::gif::GifDecoder::new(Cursor::new(truncated)).unwrap().into_frames();
+        assert!(frames.next().unwrap().is_ok());
+        assert!(frames.next().unwrap().is_err());
+        drop(frames);
+        let out = process(truncated, Kind::Gif, &Profile { compress_over: 0, ..STANDARD }).unwrap();
+        assert_eq!(out.bytes, truncated);
+        for edge in [12000u16, 20000] {
+            data[6..8].copy_from_slice(&edge.to_le_bytes());
+            data[8..10].copy_from_slice(&edge.to_le_bytes());
+            assert!(is_animated_gif(&data).unwrap_err().to_string().contains("畫布"));
+        }
     }
 
     #[test]
@@ -558,4 +729,35 @@ pub fn block_diff(a: &[u8], ak: Kind, b: &[u8], bk: Kind) -> Result<f64> {
         }
     }
     Ok(worst)
+}
+
+#[cfg(test)]
+mod sheet_tests {
+    use super::*;
+
+    #[test]
+    fn frame_sheet() {
+        use image::codecs::gif::GifEncoder;
+        let gif = |n: u8| {
+            let mut b = Vec::new();
+            {
+                let mut e = GifEncoder::new(&mut b);
+                for i in 0..n {
+                    e.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(60, 40, image::Rgba([i * 2, 200 - i, 9, 255])))).unwrap();
+                }
+            }
+            b
+        };
+        assert!(sheet(&gif(1), Kind::Gif).unwrap().is_none());
+        let (o, n) = sheet(&gif(2), Kind::Gif).unwrap().unwrap();
+        assert_eq!((o.width, o.height, n), (800, 267, 2));
+        // 長動圖：六格、3×2，最後一格取自後段
+        let (o, n) = sheet(&gif(100), Kind::Gif).unwrap().unwrap();
+        assert_eq!((o.width, o.height, n), (1200, 534, 6));
+        let img = image::load_from_memory(&o.bytes).unwrap().to_rgb8();
+        assert!(img.get_pixel(1000, 400)[0] > img.get_pixel(200, 100)[0] + 100);
+        // 轉成動態 WebP 後一樣讀得到（編碼器會合併幾乎相同的格）
+        let w = encode_animated_gif(&gif(9), 70.0, 480).unwrap();
+        assert!(sheet(&w.bytes, Kind::WebP).unwrap().unwrap().1 >= 2);
+    }
 }

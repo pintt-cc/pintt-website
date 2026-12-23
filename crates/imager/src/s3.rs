@@ -252,6 +252,10 @@ impl BlobStore for S3Store {
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         Self::check_key(key)?;
         let r = self.send("GET", key, &[], b"", &[])?;
+        if r.0 == 404 {
+            // 確定不存在（和逾時、5xx 等暫時失敗分開；呼叫端用 io::ErrorKind::NotFound 判斷）
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("GET {key} 失敗（404）")).into());
+        }
         self.ok("GET", key, r)
     }
 

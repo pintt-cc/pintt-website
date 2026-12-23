@@ -26,10 +26,20 @@ struct Agent {
     docker: Docker,
     project: String,
     restartable: Vec<String>,
+    /// 一定要在執行的服務（notifier 用來判斷有沒有服務不見了）
+    required: Vec<String>,
     last_restart: Mutex<HashMap<String, Instant>>,
+    /// 取容器狀態整批的期限
+    collect_deadline: Duration,
 }
 
 const RESTART_COOLDOWN: Duration = Duration::from_secs(60);
+/// 取容器狀態整批最多花多久。呼叫端（後台、警報）等 20 秒，要比它短，逾時也來得及把已經拿到的回出去
+const COLLECT_DEADLINE: Duration = Duration::from_secs(12);
+/// 同時向 Docker 查幾個容器
+const COLLECT_PARALLEL: usize = 6;
+/// 沒設定 REQUIRED 時的必要服務（compose.yaml 裡沒有 profile 的長駐服務；tunnel 是選用的、migrate 是一次性的）
+const DEFAULT_REQUIRED: &str = "db,crawler,imager,admin-api,admin-web,public-api,member-api,public-web,backup,ops-agent,notifier,seo";
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     path.iter().try_fold(v, |v, k| v.get(*k))?.as_str()
@@ -63,24 +73,60 @@ impl Agent {
         bail!("找不到服務 {service}")
     }
 
-    async fn containers(&self) -> Result<Vec<Container>> {
-        let mut out = Vec::new();
-        for c in self.list().await? {
-            let Some(id) = c["Id"].as_str() else { continue };
-            let service = c["Labels"]["com.docker.compose.service"].as_str().unwrap_or("").to_string();
-            let inspect = self.docker.json(&format!("/containers/{id}/json")).await.unwrap_or(Value::Null);
+    /// 容器狀態。每個容器要另外查細節（健康狀態、記憶體），Docker 忙的時候一個就可能卡十幾秒：
+    /// 有限並行地查，整批共用一個期限；到期就回已經拿到的，沒拿到細節的服務列在 incomplete。
+    /// 容器有沒有在執行以清單為準（清單本身拿不到才算失敗），所以部分逾時不會變成「全部不明」。
+    /// 呼叫端取消（這個 future 被丟掉）時，還在跑的查詢一起取消。
+    async fn containers(&self) -> Result<(Vec<Container>, Vec<String>)> {
+        let deadline = tokio::time::Instant::now() + self.collect_deadline;
+        let list = tokio::time::timeout_at(deadline, self.list()).await.map_err(|_| anyhow::anyhow!("Docker 逾時"))??;
+        let sem = Arc::new(tokio::sync::Semaphore::new(COLLECT_PARALLEL));
+        let mut set = tokio::task::JoinSet::new();
+        for (i, c) in list.iter().enumerate() {
+            let Some(id) = c["Id"].as_str().map(str::to_string) else { continue };
             let running = c["State"].as_str() == Some("running");
-            let (mem_usage, mem_limit) = if running {
-                match self.docker.json(&format!("/containers/{id}/stats?stream=false&one-shot=true")).await {
-                    Ok(s) => {
-                        let usage = s["memory_stats"]["usage"].as_u64();
-                        let cache = s["memory_stats"]["stats"]["inactive_file"].as_u64().unwrap_or(0);
-                        (usage.map(|u| u.saturating_sub(cache)), s["memory_stats"]["limit"].as_u64())
-                    }
-                    Err(_) => (None, None),
+            let (docker, sem, wait) = (self.docker.clone(), sem.clone(), self.collect_deadline);
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let inspect = docker.json_within(&format!("/containers/{id}/json"), wait).await.ok();
+                let stats = if running { docker.json_within(&format!("/containers/{id}/stats?stream=false&one-shot=true"), wait).await.ok() } else { None };
+                (i, inspect, stats)
+            });
+        }
+        let mut details: HashMap<usize, (Option<Value>, Option<Value>)> = HashMap::new();
+        loop {
+            match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(Some(Ok((i, inspect, stats)))) => {
+                    details.insert(i, (inspect, stats));
                 }
-            } else {
-                (None, None)
+                Ok(Some(Err(_))) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    // 期限到了：剩下的不等了（丟掉 JoinSet 會取消還在跑的查詢）
+                    set.abort_all();
+                    break;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut incomplete = Vec::new();
+        for (i, c) in list.iter().enumerate() {
+            if c["Id"].as_str().is_none() {
+                continue;
+            }
+            let service = c["Labels"]["com.docker.compose.service"].as_str().unwrap_or("").to_string();
+            let (inspect, stats) = details.remove(&i).unwrap_or((None, None));
+            if inspect.is_none() {
+                incomplete.push(service.clone());
+            }
+            let inspect = inspect.unwrap_or(Value::Null);
+            let (mem_usage, mem_limit) = match &stats {
+                Some(s) => {
+                    let usage = s["memory_stats"]["usage"].as_u64();
+                    let cache = s["memory_stats"]["stats"]["inactive_file"].as_u64().unwrap_or(0);
+                    (usage.map(|u| u.saturating_sub(cache)), s["memory_stats"]["limit"].as_u64())
+                }
+                None => (None, None),
             };
             out.push(Container {
                 restartable: self.restartable.contains(&service),
@@ -99,7 +145,8 @@ impl Agent {
             });
         }
         out.sort_by(|a, b| a.service.cmp(&b.service));
-        Ok(out)
+        incomplete.sort();
+        Ok((out, incomplete))
     }
 
     async fn restart(&self, service: &str) -> Result<()> {
@@ -122,7 +169,10 @@ impl Agent {
         let r: Result<Response> = async {
             Ok(match req {
                 Request::Host => Response::Host(host::read().await?),
-                Request::Containers => Response::Containers { items: self.containers().await? },
+                Request::Containers => {
+                    let (items, incomplete) = self.containers().await?;
+                    Response::Containers { items, required: self.required.clone(), incomplete }
+                }
                 Request::Restart { service } => {
                     self.restart(&service).await?;
                     Response::Restarted { service }
@@ -140,13 +190,21 @@ impl Agent {
 
 async fn serve_conn(agent: Arc<Agent>, stream: UnixStream) -> Result<()> {
     let (rd, mut wr) = stream.into_split();
+    let mut rd = BufReader::new(rd.take(4096));
     let mut line = String::new();
     // 請求最多 4KB、10 秒內要送完
-    tokio::time::timeout(Duration::from_secs(10), BufReader::new(rd.take(4096)).read_line(&mut line))
-        .await
-        .context("請求逾時")??;
+    tokio::time::timeout(Duration::from_secs(10), rd.read_line(&mut line)).await.context("請求逾時")??;
     let resp = match serde_json::from_str::<Request>(line.trim()) {
-        Ok(req) => agent.handle(req).await,
+        // 重啟不能做到一半丟下：就算對方等不及走了也做完
+        Ok(req @ Request::Restart { .. }) => agent.handle(req).await,
+        // 其他都是唯讀查詢：對方斷線（等不及了）就不用再查，讓出 Docker 與名額
+        Ok(req) => {
+            let mut probe = [0u8; 1];
+            tokio::select! {
+                r = agent.handle(req) => r,
+                _ = rd.read(&mut probe) => return Ok(()),
+            }
+        }
         Err(_) => Response::Error { message: "請求格式錯誤".into() },
     };
     let mut out = serde_json::to_vec(&resp)?;
@@ -168,13 +226,20 @@ async fn main() -> Result<()> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect(),
+        required: std::env::var("REQUIRED")
+            .unwrap_or_else(|_| DEFAULT_REQUIRED.into())
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
         last_restart: Mutex::new(HashMap::new()),
+        collect_deadline: COLLECT_DEADLINE,
     });
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| format!("無法建立 {path}"))?;
     // 只有同一個使用者（admin-api、notifier 都是 65532）連得進來
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    info!(version = env!("CARGO_PKG_VERSION"), socket = %path, project = %agent.project, restartable = ?agent.restartable, "pintt-ops-agent 啟動");
+    info!(version = env!("CARGO_PKG_VERSION"), socket = %path, project = %agent.project, restartable = ?agent.restartable, required = ?agent.required, "pintt-ops-agent 啟動");
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // 同時最多處理 4 個請求
@@ -198,3 +263,6 @@ async fn main() -> Result<()> {
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

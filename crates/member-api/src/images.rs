@@ -1,7 +1,7 @@
 //! 會員看備份圖片（需要「看我們備份的圖片」權限）。
 //!
 //! - `GET /a/{board}/{pid}/images`：這篇文章裡每個圖片連結對應的備份（原圖網址 → 圖片 ID）。
-//! - `GET /img/{id}`：圖片內容。圖在本機就直接回；只在冷備份（異地 WebDAV）或 R2 的，
+//! - `GET /img/{id}`：圖片內容。圖在本機就直接回；只在冷儲存（WebDAV）或 R2 的，
 //!   排入 ops.image_restores 讓備份服務取回，先回 202「還原中」，取回後放在快取目錄，之後就直接回。
 //! 圖片 ID 是內容雜湊（SHA-256）的十六進位。
 use crate::auth::Member;
@@ -18,38 +18,29 @@ use std::path::Component;
 /// 每位會員每分鐘最多看幾張備份圖（一篇文章可能有幾十張）
 const IMAGES_PER_MIN: u32 = 600;
 
-async fn require_images(state: &AppState, m: &Member) -> ApiResult<()> {
+fn throttle_images(state: &AppState, m: &Member) -> ApiResult<()> {
     if !state.limiter.check(&format!("img:{}", m.id), IMAGES_PER_MIN, std::time::Duration::from_secs(60)) {
         return Err(ApiError::TooMany);
     }
-    let ok: Option<bool> = sqlx::query_scalar("SELECT perm_images FROM members.accounts WHERE id = $1 AND status = 'active'")
-        .bind(m.id)
-        .fetch_optional(&state.pool)
-        .await?;
-    match ok {
-        Some(true) => Ok(()),
-        Some(false) => Err(ApiError::Forbidden("你的帳號目前沒有看備份圖片的權限")),
-        None => Err(ApiError::Unauthorized("請先登入")),
-    }
+    Ok(())
 }
 
 pub async fn article_images(State(state): State<AppState>, m: Member, Path((board, pid)): Path<(String, String)>) -> ApiResult<Json<serde_json::Value>> {
-    require_images(&state, &m).await?;
-    // 只限還在 mem.articles 裡的文章（應要求撤下的已經排除）
-    let rows = sqlx::query(
-        r"SELECT ai.url, ai.sha256 FROM mem.article_images ai
-           WHERE ai.article_id = (SELECT id FROM mem.articles WHERE board = $1 AND ptt_id = $2)
-           LIMIT 500",
-    )
-    .bind(&board)
-    .bind(&pid)
-    .fetch_all(&state.pool)
-    .await?;
-    let items: Vec<_> = rows
-        .iter()
+    throttle_images(&state, &m)?;
+    let (rows, scoped) = match crate::reading::readable_article_id(&state, m.id, &board, &pid).await {
+        Ok(article) => (sqlx::query("SELECT url, sha256 FROM mem.article_images WHERE article_id = $1 LIMIT 500")
+            .bind(article).fetch_all(&state.pool).await?, false),
+        Err(ApiError::NotFound | ApiError::Forbidden(_)) => {
+            let urls = crate::reading::cold_image_urls(&state, m.id, &board, &pid).await?;
+            (sqlx::query("SELECT url, sha256 FROM mem.stored_image_urls WHERE url = ANY($1) LIMIT 500")
+                .bind(urls).fetch_all(&state.pool).await?, true)
+        }
+        Err(e) => return Err(e),
+    };
+    let items: Vec<_> = rows.iter()
         .map(|r| json!({ "url": r.get::<String, _>("url"), "id": hex::encode(r.get::<Vec<u8>, _>("sha256")) }))
         .collect();
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(json!({ "items": items, "scoped": scoped })))
 }
 
 fn safe_rel(key: &str) -> Option<&std::path::Path> {
@@ -66,49 +57,91 @@ fn image_response(bytes: Vec<u8>, mime: &str) -> Response {
 }
 
 pub async fn image(State(state): State<AppState>, m: Member, Path(id): Path<String>) -> ApiResult<Response> {
-    require_images(&state, &m).await?;
+    throttle_images(&state, &m)?;
     let Ok(sha) = hex::decode(&id) else { return Err(ApiError::NotFound) };
     if sha.len() != 32 {
         return Err(ApiError::NotFound);
     }
-    let Some(r) = sqlx::query("SELECT mime, storage, storage_key FROM mem.images WHERE sha256 = $1")
-        .bind(&sha)
-        .fetch_optional(&state.pool)
-        .await?
-    else {
-        return Err(ApiError::NotFound);
-    };
+    let r = crate::reading::readable_image(&state, m.id, &sha).await?;
+    deliver_image(&state, r).await
+}
+
+pub async fn cold_image(State(state): State<AppState>, m: Member, Path((board, pid, id)): Path<(String, String, String)>) -> ApiResult<Response> {
+    throttle_images(&state, &m)?;
+    let Ok(sha) = hex::decode(&id) else { return Err(ApiError::NotFound) };
+    if sha.len() != 32 { return Err(ApiError::NotFound); }
+    let urls = crate::reading::cold_image_urls(&state, m.id, &board, &pid).await?;
+    let r = sqlx::query(
+        r"SELECT mime, storage, storage_key FROM mem.images i WHERE i.sha256 = $1
+          AND EXISTS (SELECT 1 FROM mem.stored_image_urls u WHERE u.sha256 = i.sha256 AND u.url = ANY($2))",
+    ).bind(sha).bind(urls).fetch_optional(&state.pool).await?.ok_or(ApiError::NotFound)?;
+    deliver_image(&state, r).await
+}
+
+async fn deliver_image(state: &AppState, r: sqlx::postgres::PgRow) -> ApiResult<Response> {
     let (mime, storage, key): (String, String, String) = (r.get("mime"), r.get("storage"), r.get("storage_key"));
     let rel = safe_rel(&key).ok_or(ApiError::NotFound)?;
+    let failed = |msg: &'static str| Ok((StatusCode::NOT_FOUND, Json(json!({ "status": "failed", "message": msg }))).into_response());
     if storage == "local" {
-        if let Ok(b) = tokio::fs::read(state.cfg.image_dir.join(rel)).await {
-            return Ok(image_response(b, &mime));
-        }
+        // 資料庫說在本機：讀不到就是檔案遺失或磁碟有問題。直接回報，不排入取回
+        // （取回程式看到「在本機」會當成不用處理，使用者只會一直等）
+        return match tokio::fs::read(state.cfg.image_dir.join(rel)).await {
+            Ok(b) => Ok(image_response(b, &mime)),
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "備份圖片在本機但讀不到");
+                failed("這張備份圖片讀不到")
+            }
+        };
     }
-    // 不在本機：看快取（之前取回過的）
-    let restore = sqlx::query("SELECT done_at IS NOT NULL AS done, error FROM ops.image_restores WHERE storage_key = $1")
-        .bind(&key)
-        .fetch_optional(&state.pool)
-        .await?;
-    if let Some(r) = &restore {
-        if r.get::<bool, _>("done") {
+    // 不在本機：看取回的狀態
+    let restore = sqlx::query(
+        "SELECT done_at IS NOT NULL AS done, error IS NOT NULL AS failed,
+                coalesce(failed_at, requested_at) < now() - interval '1 hour' AS retry
+           FROM ops.image_restores WHERE storage_key = $1",
+    )
+    .bind(&key)
+    .fetch_optional(&state.pool)
+    .await?;
+    match restore.as_ref().map(|r| (r.get::<bool, _>("done"), r.get::<bool, _>("failed"), r.get::<bool, _>("retry"))) {
+        // 取回過：讀快取
+        Some((true, _, _)) => {
             if let Ok(b) = tokio::fs::read(state.cfg.cache_dir.join(rel)).await {
                 sqlx::query("UPDATE ops.image_restores SET last_access = now() WHERE storage_key = $1").bind(&key).execute(&state.pool).await?;
                 return Ok(image_response(b, &mime));
             }
-        } else if r.get::<Option<String>, _>("error").is_some() {
-            return Ok((StatusCode::NOT_FOUND, Json(json!({ "status": "failed", "message": "這張備份圖片取不回來" }))).into_response());
+            // 標成完成但快取檔不見了（被清掉、磁碟換過）：清掉完成狀態重新排。
+            // 只在還是「已完成」時才改，同時來的兩個要求不會重複重設
+            sqlx::query(
+                "UPDATE ops.image_restores SET done_at = NULL, error = NULL, failed_at = NULL, requested_at = now(), last_access = now()
+                  WHERE storage_key = $1 AND done_at IS NOT NULL",
+            )
+            .bind(&key)
+            .execute(&state.pool)
+            .await?;
+        }
+        // 取回失敗：一小時內回報失敗；滿一小時再試一次
+        Some((false, true, retry)) => {
+            if !retry {
+                return failed("這張備份圖片取不回來");
+            }
+            sqlx::query(
+                "UPDATE ops.image_restores SET error = NULL, failed_at = NULL, requested_at = now(), last_access = now()
+                  WHERE storage_key = $1 AND error IS NOT NULL",
+            )
+            .bind(&key)
+            .execute(&state.pool)
+            .await?;
+        }
+        // 排隊中：只記「還有人在等」，不動排隊時間（不然一直輪詢的反而被排到最後）
+        Some((false, false, _)) => {
+            sqlx::query("UPDATE ops.image_restores SET last_access = now() WHERE storage_key = $1").bind(&key).execute(&state.pool).await?;
+        }
+        None => {
+            sqlx::query("INSERT INTO ops.image_restores (storage_key) VALUES ($1) ON CONFLICT (storage_key) DO NOTHING")
+                .bind(&key)
+                .execute(&state.pool)
+                .await?;
         }
     }
-    // 排入取回（重複要求只更新時間；之前失敗或快取被清掉的重新排）
-    sqlx::query(
-        r"INSERT INTO ops.image_restores (storage_key) VALUES ($1)
-          ON CONFLICT (storage_key) DO UPDATE SET requested_at = now(), last_access = now(),
-                 error = CASE WHEN ops.image_restores.error IS NOT NULL AND ops.image_restores.requested_at < now() - interval '1 hour'
-                              THEN NULL ELSE ops.image_restores.error END",
-    )
-    .bind(&key)
-    .execute(&state.pool)
-    .await?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "status": "restoring", "message": "正在從冷備份還原…" }))).into_response())
+    Ok((StatusCode::ACCEPTED, Json(json!({ "status": "restoring", "message": "正在從冷儲存還原…" }))).into_response())
 }

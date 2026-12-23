@@ -34,6 +34,8 @@ export default function App({ Component, pageProps }: AppProps) {
     ...(can(me, "reviewer") ? [{ href: "/mail/", label: "信箱" }] : []),
     { href: "/masks/", label: "使用者遮蔽" },
     { href: "/members/", label: "會員" },
+    { href: "/topics/", label: "話題" },
+    { href: "/memes/", label: "梗圖" },
     { href: "/storage/", label: "儲存與備份" },
     { href: "/ops/", label: "維運" },
     { href: "/audit/", label: "稽核紀錄" },

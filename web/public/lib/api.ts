@@ -16,8 +16,9 @@ export async function api<T>(req: IncomingMessage, path: string): Promise<ApiRes
   if (typeof ip === "string") headers["x-real-ip"] = ip;
   const ua = req.headers["user-agent"];
   if (typeof ua === "string") headers["user-agent"] = ua.slice(0, 300);
+  const search = path.startsWith("/api/search?");
   try {
-    const res = await fetch(BASE + path, { headers, cache: "no-store", signal: AbortSignal.timeout(10000) });
+    const res = await fetch(BASE + path, { headers, cache: "no-store", signal: AbortSignal.timeout(search ? 25000 : 10000) });
     if (res.ok) return { kind: "ok", data: (await res.json()) as T };
     if (res.status === 503) {
       const b = await res.json().catch(() => null);
@@ -26,8 +27,8 @@ export async function api<T>(req: IncomingMessage, path: string): Promise<ApiRes
     if (res.status === 404) return { kind: "notfound" };
     if (res.status === 410) return { kind: "expired" };
     return { kind: "error", status: res.status };
-  } catch {
-    return { kind: "error", status: 502 };
+  } catch (e) {
+    return { kind: "error", status: search && e instanceof Error && e.name === "TimeoutError" ? 504 : 502 };
   }
 }
 

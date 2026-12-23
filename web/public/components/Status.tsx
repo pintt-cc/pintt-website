@@ -1,9 +1,10 @@
+import { fmtTime as fmt } from "@/lib/format";
 import Link from "next/link";
 import Layout from "./Layout";
 import Logo from "./Logo";
 import { UnlockCard } from "./MemberBoard";
 
-type Kind = "maintenance" | "notfound" | "expired" | "error" | "loading" | "unlock" | "locked";
+type Kind = "maintenance" | "notfound" | "expired" | "error" | "loading" | "unlock" | "locked" | "removed" | "restoring";
 
 const TITLE: Record<Kind, string> = {
   loading: "載入中",
@@ -13,13 +14,14 @@ const TITLE: Record<Kind, string> = {
   error: "暫時無法顯示",
   unlock: "請註冊並登入以解鎖更多文章",
   locked: "目前還不能檢視",
+  removed: "此文章已在 PTT 上移除",
+  restoring: "正在從冷儲存還原",
 };
 
-const fmt = (iso: string) => new Date(iso).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 /** 維護中、找不到、需要登入、沒有權限、暫時錯誤共用的畫面 */
-export default function Status({ kind, bbs, message, endsAt, availableAt }: {
-  kind: Kind; bbs: boolean; message?: string; endsAt?: string | null; availableAt?: string | null;
+export default function Status({ kind, bbs, message, endsAt }: {
+  kind: Kind; bbs: boolean; message?: string; endsAt?: string | null;
 }) {
   const title = TITLE[kind];
   return (
@@ -32,10 +34,11 @@ export default function Status({ kind, bbs, message, endsAt, availableAt }: {
           <p className="muted" style={{ margin: 0, lineHeight: 1.8 }}>
             {kind === "maintenance" && (message || "系統維護中，請稍後再來。")}
             {kind === "maintenance" && endsAt && <><br />預計 {fmt(endsAt)} 恢復</>}
-            {kind === "notfound" && "可能還沒成為爆文、還沒到公開時間，或已應要求移除。"}
+            {kind === "notfound" && "可能推文還沒超過 5 則、作者已在定案前刪文，或已應要求移除。"}
             {kind === "expired" && "PinTT 只展示近期的熱門文章，這篇已超過展示期間。歡迎到 PTT 原站閱讀。"}
             {kind === "locked" && message}
-            {kind === "locked" && availableAt && <><br />預計 {fmt(availableAt)} 起可以檢視。</>}
+            {kind === "restoring" && (message || "這篇是舊文，正在從冷儲存還原…")}
+            {kind === "restoring" && <><br />舊文排隊取回，完成後這頁會自動顯示，請稍候。</>}
             {kind === "error" && "請稍後再試。"}
           </p>
         )}

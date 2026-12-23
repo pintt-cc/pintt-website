@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fmtTime, get, patch } from "@/lib/api";
+import { shownFor, useLatest } from "@/lib/latest";
 import { can, useMe } from "@/lib/me";
 
 const PERMS: [string, string][] = [
@@ -24,27 +25,54 @@ export default function Members() {
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
   const [data, setData] = useState<any>(null);
+  // 列表和它的查詢條件綁在一起（見 requests.tsx）；applied = 已經送出的搜尋字
+  const [list, setList] = useState<{ key: string; items: any[] } | null>(null);
+  const [applied, setApplied] = useState("");
+  const [tick, setTick] = useState(0);
   const [sel, setSel] = useState<any>(null);
   const [err, setErr] = useState("");
   const reviewer = can(me, "reviewer");
 
+  const beginList = useLatest();
+  const beginDetail = useLatest();
+  // 使用者最後點的是哪個會員（詳情區只跟著它走）
+  const wanted = useRef<number | null>(null);
+  // 目前的搜尋條件：動作完成後重新整理列表時用當下的條件，不是送出動作那時候的
+  const view = useRef({ q: applied, status });
+  view.current = { q: applied, status };
+
   const load = useCallback(() => {
+    const { q, status } = view.current;
     const p = new URLSearchParams();
     if (q.trim()) p.set("q", q.trim());
     if (status) p.set("status", status);
-    get(`/members?${p}`).then(setData).catch((e) => setErr(e.message));
-  }, [q, status]);
-  useEffect(() => { load(); }, [status]); // eslint-disable-line react-hooks/exhaustive-deps
+    const key = `${status}@${q}`;
+    const fresh = beginList();
+    get(`/members?${p}`)
+      .then((d) => { if (fresh()) { setData(d); setList({ key, items: d.items }); } })
+      .catch((e) => { if (fresh()) { setList(null); setErr(e.message); } });
+  }, [beginList]);
+  useEffect(() => { setErr(""); load(); }, [status, applied, tick, load]);
+  const items = shownFor(list, `${status}@${applied}`);
 
-  const open = (id: number) => get(`/members/${id}`).then(setSel).catch((e) => setErr(e.message));
+  // 點開一個會員：最後點的決定詳情區顯示誰。換人時先清掉上一位（不然載入期間的操作會落在上一位身上），
+  // 比較晚回來的舊要求丟掉
+  const open = (id: number) => {
+    wanted.current = id;
+    const fresh = beginDetail();
+    setSel((cur: any) => (cur && cur.id === id ? cur : null));
+    return get(`/members/${id}`).then((m) => { if (fresh()) setSel(m); }).catch((e) => { if (fresh()) setErr(e.message); });
+  };
   const update = async (body: any) => {
+    const target: number = sel.id;
     setErr("");
     try {
-      await patch(`/members/${sel.id}`, body);
-      await open(sel.id);
+      await patch(`/members/${target}`, body);
+      // 等待期間使用者已經點了別的會員：不要把詳情區搶回來，只更新列表
+      if (wanted.current === target) await open(target);
       load();
     } catch (e: any) {
-      setErr(e.message);
+      setErr(`${e.message}（會員 #${target}）`);
     }
   };
 
@@ -59,7 +87,7 @@ export default function Members() {
           <div className="tile"><div className="label">24 小時內註冊</div><div className="value">{data.stats.new_24h}</div></div>
         </div>
       )}
-      <form className="filters" onSubmit={(e) => { e.preventDefault(); load(); }}>
+      <form className="filters" onSubmit={(e) => { e.preventDefault(); setApplied(q); setTick((t) => t + 1); }}>
         <input placeholder="帳號" value={q} onChange={(e) => setQ(e.target.value)} />
         <select value={status} onChange={(e) => setStatus(e.target.value)}>
           <option value="">所有狀態</option>
@@ -72,7 +100,8 @@ export default function Members() {
       <table>
         <thead><tr><th>帳號</th><th>狀態</th><th>註冊</th><th>上次登入</th><th>同 IP 帳號</th></tr></thead>
         <tbody>
-          {data?.items.map((m: any) => (
+          {items === null && !err && <tr><td colSpan={5} className="loading">載入中…</td></tr>}
+          {(items ?? []).map((m: any) => (
             <tr key={m.id}>
               <td><button className="link" onClick={() => open(m.id)}>{m.username}</button></td>
               <td>{STATUS[m.status] ?? m.status}{!m.email_verified && <span className="badge">未驗證</span>}</td>

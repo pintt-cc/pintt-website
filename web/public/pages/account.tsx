@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import Simple from "@/components/Simple";
-import { m, type MemberMe, PERM_LABELS } from "@/lib/member";
+import { m, MemberError, type MemberMe, PERM_LABELS } from "@/lib/member";
 import { fmtTime, num } from "@/lib/format";
 
 export default function Account() {
@@ -11,15 +11,18 @@ export default function Account() {
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
   const [bms, setBms] = useState<{ id: number }[] | null>(null);
-  const loadBms = () => m<{ ids: number[] }>("GET", "/bookmarks/ids").then((r) => setBms(r.ids.map((id) => ({ id })))).catch(() => setBms([]));
+  const loadBms = () => m<{ ids: number[] }>("GET", "/bookmarks/ids").then((r) => setBms(r.ids.map((id) => ({ id })))).catch(() => setBms(null));
   useEffect(() => {
-    m<MemberMe>("GET", "/me").then((x) => { setMe(x); loadBms(); }).catch(() => { window.location.href = "/login"; });
+    m<MemberMe>("GET", "/me").then((x) => { setMe(x); loadBms(); }).catch((e) => {
+      if (e instanceof MemberError && e.status === 401) window.location.href = "/login";
+      else setErr("帳戶資料暫時無法載入，請稍後重新整理。");
+    });
   }, []);
   const run = async (f: () => Promise<void>) => {
     setErr(""); setMsg("");
     try { await f(); } catch (e: any) { setErr(e.message); }
   };
-  if (!me) return <Simple title="我的帳戶"><p>載入中…</p></Simple>;
+  if (!me) return <Simple title="我的帳戶"><p>{err || "載入中…"}</p></Simple>;
   return (
     <Simple title="我的帳戶">
       <h1>{me.username}</h1>
@@ -27,8 +30,8 @@ export default function Account() {
       {msg && <p className="ok-text">{msg}</p>}
       {err && <p className="error">{err}</p>}
 
-      <h2>收藏的文章</h2>
-      <p><a href="/bookmarks" className="btn">查看收藏的文章{bms !== null && ` · ${num(bms.length)} 篇`} ›</a></p>
+      <h2>收藏</h2>
+      <p><a href="/bookmarks" className="btn">查看收藏的文章{bms !== null && ` · ${num(bms.length)} 篇`} ›</a>{" "}<a href="/bookmarks?tab=memes" className="btn">查看收藏的梗圖 ›</a></p>
 
       <h2>可以瀏覽的內容</h2>
       <ul className="perm-list">

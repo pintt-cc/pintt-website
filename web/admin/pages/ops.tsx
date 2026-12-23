@@ -60,16 +60,22 @@ export default function Ops() {
     return () => clearInterval(t);
   }, [load]);
 
+  // 日誌請求的序號：先點 A 再點 B、A 比較晚回來時，不能把 A 的內容顯示在「日誌：B」底下
+  // （換服務、換行數、重新整理、關閉都會讓舊的請求作廢）
+  const logSeq = useRef(0);
   const showLogs = useCallback((svc: string, lines = logLines) => {
+    const seq = ++logSeq.current;
     setLogSvc(svc);
     setLogText("載入中…");
     get(`/ops/logs?service=${encodeURIComponent(svc)}&lines=${lines}`)
       .then((r) => {
+        if (logSeq.current !== seq) return;
         setLogText(r.text || "（沒有日誌）");
         setTimeout(() => logRef.current?.scrollTo(0, logRef.current.scrollHeight), 0);
       })
-      .catch((e) => setLogText("讀取失敗：" + e.message));
+      .catch((e) => { if (logSeq.current === seq) setLogText("讀取失敗：" + e.message); });
   }, [logLines]);
+  const closeLogs = () => { logSeq.current++; setLogSvc(""); };
 
   const run = async (label: string, f: () => Promise<unknown>, ok: string) => {
     setErr(""); setMsg(""); setBusy(label);
@@ -138,6 +144,8 @@ export default function Ops() {
       <p className="muted small">整台主機（含其他服務）的數字。每 30 秒自動更新，上次 {fmtTime(st?.generated_at)}。</p>
 
       <h3>PinTT 服務</h3>
+      {st?.problems?.length > 0 && <p className="error">服務異常：{st.problems.join("、")}</p>}
+      {st?.incomplete?.length > 0 && <p className="muted small">{st.incomplete.join("、")} 的細節（健康狀態、記憶體）讀取逾時，狀態以容器清單為準。</p>}
       {st?.containers && (
         <table>
           <thead><tr><th>服務</th><th>狀態</th><th>啟動於</th><th>重啟次數</th><th>記憶體</th><th></th></tr></thead>
@@ -177,14 +185,14 @@ export default function Ops() {
               {[100, 200, 500, 1000, 2000].map((n) => <option key={n} value={n}>最後 {n} 行</option>)}
             </select>
             <button className="secondary small" onClick={() => showLogs(logSvc)}>重新整理</button>
-            <button className="secondary small" onClick={() => setLogSvc("")}>關閉</button>
+            <button className="secondary small" onClick={closeLogs}>關閉</button>
           </div>
           <pre className="body logs" ref={logRef}>{logText}</pre>
         </>
       )}
 
       <h3>儲存與金鑰</h3>
-      <p className="muted small">圖片存放位置、Cloudflare R2、資料庫備份、異地備份在 <Link href="/storage/">儲存與備份</Link>；Turnstile、Resend、客服信箱的金鑰在 <Link href="/settings/">網站設定</Link> 各自的分類裡。</p>
+      <p className="muted small">圖片存放位置、Cloudflare R2、資料庫備份、冷儲存在 <Link href="/storage/">儲存與備份</Link>；Turnstile、Resend、客服信箱的金鑰在 <Link href="/settings/">網站設定</Link> 各自的分類裡。</p>
 
       <h3>ntfy 通知</h3>
       <div className="row wrap">

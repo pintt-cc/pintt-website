@@ -39,5 +39,5 @@ tar -cf - compose.yaml db scripts | ssh "$TARGET" "$SUDO mkdir -p '$DIR' && $SUD
 echo "== 3/4 傳送映像檔："$IMAGES
 docker save $IMAGES | gzip -"$GZ" | ssh "$TARGET" "gunzip | $SUDO docker load"
 
-echo "== 4/4 啟動（資料庫遷移會自動先跑）"
-ssh "$TARGET" "$SUDO sh -c 'cd \"$DIR\" && docker compose up -d --no-build $* && docker compose ps'"
+echo "== 4/4 啟動（資料庫遷移會自動先跑），並把這版另外標成 :$GIT_COMMIT（出問題時 scripts/release.sh rollback 切回舊版）"
+ssh "$TARGET" "$SUDO sh -c 'cd \"$DIR\" && docker compose up -d --no-build $* && sh scripts/release.sh tag $GIT_COMMIT $(echo $IMAGES) && docker compose ps'"

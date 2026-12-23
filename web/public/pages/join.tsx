@@ -9,6 +9,7 @@ export default function Join() {
   const [agree, setAgree] = useState(false);
   const [f, setF] = useState({ username: "", email: "", password: "", again: "" });
   const [token, setToken] = useState("");
+  const [resetCount, setResetCount] = useState(0);
   const [err, setErr] = useState("");
   const [done, setDone] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -28,6 +29,8 @@ export default function Join() {
     } catch (e: any) {
       setErr(e.message);
     } finally {
+      setToken("");
+      setResetCount((n) => n + 1);
       setBusy(false);
     }
   };
@@ -48,18 +51,18 @@ export default function Join() {
       <p className="muted">註冊需要驗證一次 Email，登入一律使用兩步驟驗證（TOTP）。</p>
       {cfg && !cfg.signup_enabled ? <p className="error">目前暫停註冊{cfg.email_ready ? "" : "（驗證信服務尚未開放）"}，請之後再來。</p> : (
         <form onSubmit={submit}>
-          <label>帳號（3～20 個小寫英文、數字或底線）<input value={f.username} onChange={set("username")} autoComplete="username" required /></label>
+          <label>帳號（5～20 個字，小寫英文、數字或底線）<input value={f.username} onChange={set("username")} autoComplete="username" required minLength={5} maxLength={20} pattern="[A-Za-z0-9_]{5,20}" title="5～20 個字，只能用小寫英文、數字或底線" /></label>
           <label>Email（只用來寄驗證信，不會保存）<input type="email" value={f.email} onChange={set("email")} autoComplete="email" required /></label>
           <label>密碼（至少 12 字，建議用一句話）<input type="password" value={f.password} onChange={set("password")} autoComplete="new-password" required /></label>
           <label>再輸入一次密碼<input type="password" value={f.again} onChange={set("again")} autoComplete="new-password" required /></label>
-          {cfg && <Turnstile siteKey={cfg.turnstile_site_key} onToken={onToken} />}
+          {cfg && <Turnstile siteKey={cfg.turnstile_site_key} onToken={onToken} resetCount={resetCount} />}
           <label className="agree">
             <input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} required />
             <span>我已閱讀並同意 <Link href="/about#terms" target="_blank">服務條款</Link> 與 <Link href="/about#privacy" target="_blank">隱私權政策</Link></span>
           </label>
           {err && <p className="error">{err}</p>}
           <button className="btn primary" disabled={busy || !agree || (!!cfg?.turnstile_site_key && !token)}>{busy ? "送出中…" : "註冊"}</button>
-          <p className="muted small">已經有帳號？<Link href="/login">登入</Link></p>
+          <p className="muted small">已經有帳號？<Link href="/login" className="linkish">登入</Link></p>
         </form>
       )}
     </Simple>

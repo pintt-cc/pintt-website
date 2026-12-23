@@ -52,7 +52,7 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || o[0] >= 240)
 }
 
-struct PublicOnlyResolver;
+pub struct PublicOnlyResolver;
 
 impl Resolve for PublicOnlyResolver {
     fn resolve(&self, name: Name) -> Resolving {
@@ -84,7 +84,16 @@ pub enum Fetched {
     CatchDown(String),
 }
 
-pub fn client(allow: Allowlist) -> Result<reqwest::Client> {
+/// 以 URL 解析器正規化後的主機判斷（包含十進位表示的 IP）。
+pub fn direct_host(u: &Url) -> bool {
+    matches!(u.host(), Some(url::Host::Domain(h)) if !pintt_common::settings::catch_host_matches("imgur.com,imgur.io", h))
+}
+
+pub fn direct_https(u: &Url) -> bool {
+    u.scheme() == "https" && u.port().is_none() && direct_host(u)
+}
+
+pub fn client(allow: Allowlist, live: pintt_common::settings::Live) -> Result<reqwest::Client> {
     let policy = redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 3 {
             return attempt.stop();
@@ -95,7 +104,8 @@ pub fn client(allow: Allowlist) -> Result<reqwest::Client> {
             .map(|h| allow.read().map(|s| s.contains(h)).unwrap_or(false))
             .unwrap_or(false);
         let removed = u.host_str() == Some("i.imgur.com") && u.path() == "/removed.png";
-        if u.scheme() != "https" || u.port().is_some() || !ok_host || removed {
+        if !direct_https(u) || !ok_host || removed
+            || pintt_common::settings::catch_host_matches(live.get().text("imager.catch.hosts"), u.host_str().unwrap_or_default()) {
             // 停下來，交給呼叫端看 3xx 回應判斷原因
             return attempt.stop();
         }
@@ -115,6 +125,7 @@ pub fn client(allow: Allowlist) -> Result<reqwest::Client> {
 const ACCEPT_IMAGES: &str = "image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1";
 
 pub async fn fetch(client: &reqwest::Client, url: &Url, max_bytes: usize) -> Fetched {
+    if !direct_https(url) { return Fetched::Unsupported("不允許直連這個主機".into()); }
     let resp = match client.get(url.clone()).header(ACCEPT, ACCEPT_IMAGES).send().await {
         Ok(r) => r,
         Err(e) => return Fetched::Retry(format!("連線失敗：{e}")),
@@ -137,7 +148,7 @@ pub fn catch_client() -> Result<reqwest::Client> {
 
 /// 轉址是否可以跟：https、預設埠、主機在白名單（removed.png 由呼叫端先判斷）
 fn redirect_ok(u: &Url, allow: &Allowlist) -> bool {
-    u.scheme() == "https"
+    matches!(u.host(), Some(url::Host::Domain(_))) && u.scheme() == "https"
         && u.port().is_none()
         && u.host_str().is_some_and(|h| allow.read().map(|s| s.contains(h)).unwrap_or(false))
 }
@@ -257,4 +268,12 @@ mod tests {
             assert!(is_public_ip(s.parse().unwrap()), "{s} 應允許");
         }
     }
+}
+
+#[test]
+fn direct_requests_only_to_permitted_domains() {
+    for h in ["imgur.com", "i.stack.imgur.com", "i.Imgur.COM.", "imgur.io", "m.imgur.io.", "127.0.0.1", "2130706433", "[::ffff:10.0.0.1]"] {
+        assert!(!direct_https(&Url::parse(&format!("https://{h}/p")).unwrap()), "{h}");
+    }
+    assert!(direct_https(&Url::parse("https://notimgur.com/p").unwrap()));
 }

@@ -13,7 +13,9 @@ mod error;
 mod limiter;
 mod mail;
 mod members;
+mod memes;
 mod requests;
+mod seo_topics;
 mod ops;
 mod password;
 mod settings_api;
@@ -159,15 +161,24 @@ fn router(state: AppState) -> Router {
         .route("/mail/{id}", get(mail::get))
         .route("/mail/{id}/seen", post(mail::set_seen))
         .route("/mail/{id}/reply", post(mail::reply))
+        .route("/mail/{id}/replies/{reply}/retry", post(mail::retry_reply))
         .route("/ops/storage", get(ops::storage))
         .route("/ops/storage/r2-test", post(ops::r2_test))
         .route("/ops/storage/offsite-test", post(ops::offsite_test))
         .route("/ops/storage/backup-now", post(ops::backup_now))
+        .route("/ops/storage/archive-purge", post(ops::archive_purge))
         .route("/members", get(members::list))
         .route("/members/{id}", get(members::get).patch(members::update))
         .route("/requests", get(requests::list))
         .route("/requests/{id}/decide", post(requests::decide))
-        .route("/requests/{id}/proofs/{n}", get(requests::proof));
+        .route("/requests/{id}/proofs/{n}", get(requests::proof))
+        .route("/memes", get(memes::list))
+        .route("/memes/{id}/decide", post(memes::decide))
+        .route("/memes/{id}/thumb", get(memes::thumb))
+        .route("/seo/overview", get(seo_topics::overview))
+        .route("/seo/batches/{id}/abandon", post(seo_topics::abandon_batch))
+        .route("/seo/topics", get(seo_topics::list))
+        .route("/seo/topics/{id}/decide", post(seo_topics::decide));
     let cfg = state.cfg.clone();
     Router::new()
         .nest("/api", api)

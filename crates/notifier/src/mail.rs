@@ -329,40 +329,35 @@ async fn poll(pool: &PgPool, cipher: &Cipher, s: &Settings, pass: &str) -> Resul
 async fn poll_folder(pool: &PgPool, cipher: &Cipher, s: &Settings, imap: &mut Imap, name: &str, kind: &str) -> Result<usize> {
     let sel = imap.cmd(&format!("SELECT {}", quote(name))).await?;
     let validity = uidvalidity(&sel).context("伺服器沒有回傳 UIDVALIDITY")?;
-    let cursor: Option<(i64, i64)> = sqlx::query_as("SELECT uidvalidity, last_uid FROM mail.cursors WHERE folder = $1")
-        .bind(kind)
-        .fetch_optional(pool)
-        .await?;
-    // 沒記錄過，或伺服器重編了 UID（UIDVALIDITY 變了）：當成第一次匯入（不逐封通知；重複的信靠 msg_hash 去掉）
-    let last = cursor.filter(|(v, _)| *v == validity).map(|(_, u)| u);
-    let first_import = last.is_none();
-    let mut uids: Vec<i64> = match last {
-        Some(u) => search_uids(&imap.cmd(&format!("UID SEARCH UID {}:*", u + 1)).await?).into_iter().filter(|x| *x > u).collect(),
-        None => {
-            let days = s.int("mail.import_days");
-            let all = search_uids(&imap.cmd("UID SEARCH ALL").await?);
-            // 起點：目前最新一封（import_days = 0 時不匯入舊信，只從這裡之後開始收）
-            let start = all.iter().copied().max().unwrap_or(0);
-            sqlx::query(
-                "INSERT INTO mail.cursors (folder, uidvalidity, last_uid) VALUES ($1, $2, $3)
-                 ON CONFLICT (folder) DO UPDATE SET uidvalidity = EXCLUDED.uidvalidity, last_uid = EXCLUDED.last_uid",
-            )
+    let cursor: Option<(i64, i64, Option<i64>, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT uidvalidity, last_uid, import_until, import_since FROM mail.cursors WHERE folder = $1")
             .bind(kind)
-            .bind(validity)
-            .bind(if days == 0 { start } else { 0 })
-            .execute(pool)
+            .fetch_optional(pool)
             .await?;
-            if days == 0 {
-                Vec::new()
-            } else {
-                let since = Utc::now() - chrono::Duration::days(days);
-                search_uids(&imap.cmd(&format!("UID SEARCH SINCE {}", imap_date(since))).await?)
-            }
-        }
-    };
+    // 沒記錄過，或伺服器重編了 UID（UIDVALIDITY 變了）：當成第一次匯入（不逐封通知；重複的信靠 msg_hash 去掉）
+    let cursor = cursor.filter(|(v, _, _, _)| *v == validity).map(|(_, last, until, since)| Cursor { last, until, since });
+    let plan = plan_poll(cursor, s.int("mail.import_days"), Utc::now(), &mut ImapSearch(imap)).await?;
+    if plan.save {
+        sqlx::query(
+            "INSERT INTO mail.cursors (folder, uidvalidity, last_uid, import_until, import_since) VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (folder) DO UPDATE SET uidvalidity = EXCLUDED.uidvalidity, last_uid = EXCLUDED.last_uid,
+                                                import_until = EXCLUDED.import_until, import_since = EXCLUDED.import_since",
+        )
+        .bind(kind)
+        .bind(validity)
+        .bind(plan.cursor.last)
+        .bind(plan.cursor.until)
+        .bind(plan.cursor.since)
+        .execute(pool)
+        .await?;
+    }
+    // 第一次匯入時信箱裡最新一封的 UID：這個編號以內的是匯入的舊信（分好幾批、中途失敗重來都一樣），不通知
+    let import_until = plan.cursor.until;
+    let mut uids = plan.uids;
     uids.sort();
     uids.dedup();
     let mut got = 0;
+    let mut imported = 0;
     for uid in uids.into_iter().take(FETCH_BATCH) {
         let r = imap.cmd(&format!("UID FETCH {uid} (UID INTERNALDATE BODY.PEEK[])")).await?;
         let raw = r.literals.into_iter().max_by_key(|l| l.len()).unwrap_or_default();
@@ -396,7 +391,11 @@ async fn poll_folder(pool: &PgPool, cipher: &Cipher, s: &Settings, imap: &mut Im
         }
         got += 1;
         // 第一次匯入的舊信不逐封通知；通知失敗不影響收信
-        if !first_import && s.bool("notify.event.mail") {
+        let importing = import_until.is_some_and(|b| uid <= b);
+        if importing {
+            imported += 1;
+        }
+        if !importing && s.bool("notify.event.mail") {
             let subject = data["subject"].as_str().unwrap_or("");
             let body = format!("{}\n{}", display_from(&data), subject);
             let res = if kind == "Junk" {
@@ -410,10 +409,94 @@ async fn poll_folder(pool: &PgPool, cipher: &Cipher, s: &Settings, imap: &mut Im
             }
         }
     }
-    if first_import && got > 0 {
-        info!(got, folder = kind, "客服信箱：已匯入舊信");
+    if imported > 0 {
+        info!(got = imported, folder = kind, "客服信箱：已匯入舊信");
     }
     Ok(got)
+}
+
+/// 收信游標。`until`／`since` 只有第一次匯入舊信時才有：
+/// UID 在 `until` 以內的是「匯入的舊信」（只收日期在 `since` 之後的、不通知）；`until` 之後的是新信（全收、通知）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cursor {
+    last: i64,
+    until: Option<i64>,
+    since: Option<DateTime<Utc>>,
+}
+
+/// 信箱的查詢（正式用 IMAP；測試用假信箱）
+trait MailSearch {
+    /// 全部信件的 UID
+    async fn all(&mut self) -> Result<Vec<i64>>;
+    /// UID 在 from..=to 之間、日期在 since 之後的
+    async fn range_since(&mut self, from: i64, to: i64, since: DateTime<Utc>) -> Result<Vec<i64>>;
+    /// UID 大於 after 的
+    async fn after(&mut self, after: i64) -> Result<Vec<i64>>;
+}
+
+struct ImapSearch<'a>(&'a mut Imap);
+
+impl MailSearch for ImapSearch<'_> {
+    async fn all(&mut self) -> Result<Vec<i64>> {
+        Ok(search_uids(&self.0.cmd("UID SEARCH ALL").await?))
+    }
+    async fn range_since(&mut self, from: i64, to: i64, since: DateTime<Utc>) -> Result<Vec<i64>> {
+        let r = self.0.cmd(&format!("UID SEARCH UID {from}:{to} SINCE {}", imap_date(since))).await?;
+        Ok(search_uids(&r).into_iter().filter(|u| (from..=to).contains(u)).collect())
+    }
+    async fn after(&mut self, after: i64) -> Result<Vec<i64>> {
+        // 「N:*」在沒有更新的信時會回傳最後一封，所以要再篩一次
+        let r = self.0.cmd(&format!("UID SEARCH UID {}:*", after + 1)).await?;
+        Ok(search_uids(&r).into_iter().filter(|u| *u > after).collect())
+    }
+}
+
+struct Plan {
+    /// 這一輪要收的 UID（由小到大；呼叫端一次只收一批，每收一封就把游標往前移）
+    uids: Vec<i64>,
+    cursor: Cursor,
+    /// 游標有變、要存起來
+    save: bool,
+}
+
+/// 決定這一輪要收哪些信。
+/// - 第一次（沒有游標）：以「全部信件」查到的最新 UID 為上界。import_days = 0 或上界以內沒有近期的信 → 游標直接放在上界，
+///   之後只收新信。有近期的信 → 游標從 0 開始，上界以內只收日期符合的；上界與起始日期存起來，分幾批、中斷重來都用同一組。
+///   查詢之間才進來的信（UID 大於上界）是新信，照常通知。
+/// - 匯入還沒收完（游標 < 上界）：上界以內繼續照同一個日期收，加上上界之後的新信。上界以內收完了就把游標推到上界。
+/// - 平常：收游標之後的。
+async fn plan_poll(cursor: Option<Cursor>, import_days: i64, now: DateTime<Utc>, m: &mut impl MailSearch) -> Result<Plan> {
+    let (mut cur, mut save) = match cursor {
+        Some(c) => (c, false),
+        None => {
+            let newest = m.all().await?.into_iter().max().unwrap_or(0);
+            let c = if import_days > 0 && newest > 0 {
+                Cursor { last: 0, until: Some(newest), since: Some(now - chrono::Duration::days(import_days)) }
+            } else {
+                Cursor { last: newest, until: None, since: None }
+            };
+            (c, true)
+        }
+    };
+    let mut uids = Vec::new();
+    if let Some(until) = cur.until {
+        // 起始日期不見了（0073 版建立、還沒收完就升級的游標只有上界，沒有記日期）：原本的日期無從得知，
+        // 上界以內剩下的信全部收（寧可多收幾封舊信，也不能漏信）。這些仍算匯入的舊信，不通知。
+        let since = cur.since.unwrap_or(DateTime::UNIX_EPOCH);
+        if cur.last < until {
+            let old = m.range_since(cur.last + 1, until, since).await?;
+            if old.is_empty() {
+                // 上界以內沒有要收的了：匯入結束
+                cur.last = until;
+                save = true;
+            }
+            uids.extend(old);
+        }
+    }
+    uids.extend(m.after(cur.last.max(cur.until.unwrap_or(0))).await?);
+    uids.sort();
+    uids.dedup();
+    Ok(Plan { uids, cursor: cur, save })
 }
 
 // ---------- 寄信 ----------
@@ -508,7 +591,7 @@ async fn smtp_send(host: &str, user: &str, pass: &str, from: &str, to: &str, msg
 
 async fn send_outbox(pool: &PgPool, cipher: &Cipher, s: &Settings, pass: &str) -> Result<()> {
     let rows = sqlx::query(
-        "SELECT id, reply_to, data_enc, attempts FROM mail.outbox WHERE sent_at IS NULL AND NOT gave_up ORDER BY created_at LIMIT 10",
+        "SELECT id, reply_to, data_enc, attempts FROM mail.outbox WHERE sent_at IS NULL AND NOT gave_up AND next_attempt_at <= now() ORDER BY next_attempt_at, id LIMIT 10",
     )
     .fetch_all(pool)
     .await?;
@@ -534,12 +617,17 @@ async fn send_outbox(pool: &PgPool, cipher: &Cipher, s: &Settings, pass: &str) -
             Err(e) => {
                 let attempts: i32 = r.get::<i32, _>("attempts") + 1;
                 let msg: String = format!("{e:#}").chars().take(300).collect();
-                sqlx::query("UPDATE mail.outbox SET attempts = $2, last_error = $3, gave_up = $2 >= 5 WHERE id = $1")
+                sqlx::query("UPDATE mail.outbox SET attempts = $2, last_error = $3, gave_up = $2 >= 5, next_attempt_at = now() + make_interval(mins => $4) WHERE id = $1")
                     .bind(id)
                     .bind(attempts)
                     .bind(&msg)
+                    .bind([15, 60, 180, 360][(attempts - 1).clamp(0, 3) as usize])
                     .execute(pool)
                     .await?;
+                if attempts >= 5 {
+                    enqueue(pool, "alert", "mail.outbox_failed", "客服回覆寄送失敗",
+                        &format!("回覆 #{id} 已暫停重試，請到客服信箱重寄。"), 4, &["mailbox"]).await?;
+                }
                 warn!(id, attempts, error = %msg, "客服信箱：寄信失敗");
             }
         }
@@ -627,6 +715,123 @@ mod tests {
         assert!(m.contains("In-Reply-To: <orig@example.com>\r\n"));
         assert!(m.contains("References: <orig@example.com>\r\n"));
         assert!(m.contains("Content-Transfer-Encoding: base64"));
+    }
+
+    /// 假信箱：(UID, 日期)
+    struct FakeBox(Vec<(i64, DateTime<Utc>)>);
+
+    impl MailSearch for FakeBox {
+        async fn all(&mut self) -> Result<Vec<i64>> {
+            Ok(self.0.iter().map(|m| m.0).collect())
+        }
+        async fn range_since(&mut self, from: i64, to: i64, since: DateTime<Utc>) -> Result<Vec<i64>> {
+            Ok(self.0.iter().filter(|m| (from..=to).contains(&m.0) && m.1 >= since).map(|m| m.0).collect())
+        }
+        async fn after(&mut self, after: i64) -> Result<Vec<i64>> {
+            Ok(self.0.iter().filter(|m| m.0 > after).map(|m| m.0).collect())
+        }
+    }
+
+    /// 跑一輪收信（同 poll_folder：一次一批、每封推進游標）。回傳這一輪收的（UID, 有沒有通知）。
+    /// `stop_after`：收了幾封之後中斷（模擬連線斷掉）。
+    async fn round(cur: &mut Option<Cursor>, days: i64, now: DateTime<Utc>, b: &mut FakeBox, batch: usize, stop_after: Option<usize>) -> Vec<(i64, bool)> {
+        let plan = plan_poll(*cur, days, now, b).await.unwrap();
+        let mut c = plan.cursor;
+        let mut got = Vec::new();
+        for uid in plan.uids.into_iter().take(batch) {
+            if stop_after.is_some_and(|n| got.len() >= n) {
+                break;
+            }
+            got.push((uid, !c.until.is_some_and(|u| uid <= u)));
+            c.last = c.last.max(uid);
+        }
+        *cur = Some(c);
+        got
+    }
+
+    #[tokio::test]
+    async fn first_import_keeps_date_filter_across_batches() {
+        let now = Utc::now();
+        let (recent, old) = (now - chrono::Duration::days(1), now - chrono::Duration::days(400));
+        // 審查的例子：1–50 與 52 是近期的信，51 是後來才搬進來、日期很舊的信
+        let mut b = FakeBox((1..=52).map(|u| (u, if u == 51 { old } else { recent })).collect());
+        let mut cur = None;
+        let r1 = round(&mut cur, 7, now, &mut b, 50, None).await;
+        assert_eq!(r1.iter().map(|x| x.0).collect::<Vec<_>>(), (1..=50).collect::<Vec<_>>());
+        let r2 = round(&mut cur, 7, now, &mut b, 50, None).await;
+        assert_eq!(r2, vec![(52, false)], "第二批不能把日期不合的 51 收進來，52 是匯入的舊信不通知");
+        assert!(r1.iter().all(|x| !x.1));
+        // 之後進來的新信：只通知一次
+        b.0.push((53, now));
+        assert_eq!(round(&mut cur, 7, now, &mut b, 50, None).await, vec![(53, true)]);
+        assert!(round(&mut cur, 7, now, &mut b, 50, None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_import_resumes_after_interruption() {
+        let now = Utc::now();
+        let recent = now - chrono::Duration::days(1);
+        let mut b = FakeBox((1..=30).map(|u| (u, recent)).collect());
+        let mut cur = None;
+        // 收到第 10 封就斷線
+        let r1 = round(&mut cur, 7, now, &mut b, 50, Some(10)).await;
+        assert_eq!(r1.len(), 10);
+        // 中斷期間進了一封新信
+        b.0.push((31, now));
+        let r2 = round(&mut cur, 7, now, &mut b, 50, None).await;
+        assert_eq!(r2.iter().map(|x| x.0).collect::<Vec<_>>(), (11..=31).collect::<Vec<_>>());
+        assert!(r2.iter().filter(|x| x.0 <= 30).all(|x| !x.1), "重跑的舊信還是不通知");
+        assert_eq!(r2.last(), Some(&(31, true)), "中斷期間的新信要通知");
+        assert!(round(&mut cur, 7, now, &mut b, 50, None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_cursor_without_date_keeps_importing() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(400);
+        // 0073 版留下的游標：收到 50、上界 120、沒有起始日期。51–120 不能漏掉（其中有很舊的信也照收）
+        let mut b = FakeBox((1..=120).map(|u| (u, if u % 2 == 0 { old } else { now })).collect());
+        let mut cur = Some(Cursor { last: 50, until: Some(120), since: None });
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.extend(round(&mut cur, 7, now, &mut b, 50, None).await);
+        }
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), (51..=120).collect::<Vec<_>>());
+        assert!(got.iter().all(|x| !x.1), "上界以內的都是匯入的舊信，不通知");
+        b.0.push((121, now));
+        assert_eq!(round(&mut cur, 7, now, &mut b, 50, None).await, vec![(121, true)]);
+    }
+
+    #[tokio::test]
+    async fn first_import_edge_cases() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(400);
+        // 只有舊信：不回頭收，游標直接到最新一封；之後只收新信
+        let mut b = FakeBox((1..=120).map(|u| (u, old)).collect());
+        let mut cur = None;
+        assert!(round(&mut cur, 7, now, &mut b, 50, None).await.is_empty());
+        assert_eq!(cur.unwrap().last, 120);
+        assert!(round(&mut cur, 7, now, &mut b, 50, None).await.is_empty(), "下一輪也不能從第 1 封開始收");
+        b.0.push((121, now));
+        assert_eq!(round(&mut cur, 7, now, &mut b, 50, None).await, vec![(121, true)]);
+        // import_days = 0：不匯入舊信
+        let mut b = FakeBox(vec![(5, now), (6, now)]);
+        let mut cur = None;
+        assert!(round(&mut cur, 0, now, &mut b, 50, None).await.is_empty());
+        assert_eq!(cur.unwrap(), Cursor { last: 6, until: None, since: None });
+        // 空信箱
+        let mut b = FakeBox(vec![]);
+        let mut cur = None;
+        assert!(round(&mut cur, 7, now, &mut b, 50, None).await.is_empty());
+        b.0.push((1, now));
+        assert_eq!(round(&mut cur, 7, now, &mut b, 50, None).await, vec![(1, true)]);
+        // 51 封近期信：分兩批，都不通知
+        let mut b = FakeBox((1..=51).map(|u| (u, now)).collect());
+        let mut cur = None;
+        let r1 = round(&mut cur, 7, now, &mut b, 50, None).await;
+        let r2 = round(&mut cur, 7, now, &mut b, 50, None).await;
+        assert_eq!((r1.len(), r2.len()), (50, 1));
+        assert!(r1.iter().chain(&r2).all(|x| !x.1));
     }
 
     #[test]

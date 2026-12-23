@@ -7,6 +7,7 @@ import { fmtTime, put } from "@/lib/api";
 export const SECRETS: { key: string; category: string; label: string; desc: string }[] = [
   { key: "turnstile.secret_key", category: "防機器人（Turnstile）", label: "Turnstile Secret Key", desc: "Cloudflare Turnstile 的 secret key（不公開的那一把）" },
   { key: "resend.api_key", category: "寄信（Resend）", label: "Resend API Key", desc: "寄會員驗證信、線上申請的確認信與通知信" },
+  { key: "anthropic.api_key", category: "SEO", label: "Anthropic API Key", desc: "主題標註用（Claude Haiku）；在 console.anthropic.com 建立，建議另開一把只給這裡用並設定用量上限" },
   { key: "mail.password", category: "客服信箱", label: "信箱的應用程式密碼", desc: "IMAP／SMTP 用（例如 Lark 的應用程式密碼），不是登入密碼" },
 ];
 

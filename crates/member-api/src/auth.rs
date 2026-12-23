@@ -54,7 +54,7 @@ fn totp_aad(id: i64) -> Vec<u8> {
 }
 
 fn valid_username(u: &str) -> bool {
-    (3..=20).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    (5..=20).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 pub(crate) fn normalize_email(e: &str) -> Option<String> {
@@ -219,7 +219,7 @@ where
 async fn partial(state: &AppState, headers: &HeaderMap, stage: &str) -> ApiResult<SessionRow> {
     match load_session(state, headers).await? {
         Some(r) if r.stage == stage => Ok(r),
-        _ => Err(ApiError::Unauthorized("請重新登入")),
+        _ => Err(ApiError::LoginStepExpired),
     }
 }
 
@@ -246,12 +246,14 @@ pub struct SignupReq {
     agree: bool,
 }
 
-async fn issue_email_token(state: &AppState, member: i64, email: &str, username: &str) -> ApiResult<()> {
+static SIGNUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+async fn issue_email_token(state: &AppState, conn: &mut sqlx::PgConnection, member: i64, email: &str, username: &str) -> ApiResult<()> {
     let token = data_encoding::BASE64URL_NOPAD.encode(&random_bytes::<32>());
     sqlx::query("INSERT INTO members.email_tokens (token_hash, member_id, expires_at) VALUES ($1, $2, now() + interval '24 hours')")
         .bind(token_hash(&token))
         .bind(member)
-        .execute(&state.pool)
+        .execute(conn)
         .await?;
     let base = state.live.get().text("member.base_url").trim_end_matches('/').to_string();
     let link = format!("{base}/verify?token={token}");
@@ -277,7 +279,7 @@ pub async fn signup(State(state): State<AppState>, ClientIp(ip): ClientIp, Json(
     if !req.agree {
         return Err(ApiError::BadRequest("請先閱讀並勾選同意服務條款與隱私權政策"));
     }
-    let ipk = ip.map(|i| i.to_string()).unwrap_or_default();
+    let ipk = ip.map(crate::limiter::ip_key).unwrap_or_default();
     if !state.limiter.check(&format!("signup:{ipk}"), 5, std::time::Duration::from_secs(3600))
         || !state.limiter.check("signup:*", 200, std::time::Duration::from_secs(3600))
     {
@@ -288,22 +290,28 @@ pub async fn signup(State(state): State<AppState>, ClientIp(ip): ClientIp, Json(
     }
     let username = req.username.trim().to_ascii_lowercase();
     if !valid_username(&username) {
-        return Err(ApiError::BadRequest("帳號只能用 3～20 個小寫英文、數字或底線"));
+        return Err(ApiError::BadRequest("帳號要 5～20 個字，只能用小寫英文、數字或底線"));
     }
     let Some(email) = normalize_email(&req.email) else { return Err(ApiError::BadRequest("Email 格式不正確")) };
     password::acceptable(&req.password, &username).map_err(ApiError::BadRequest)?;
     let email_hash = keyed_hash(&state, "email", &email);
 
-    // 同一個 Email 已註冊：不透露，照樣回「已寄出」（但不寄信、不建立帳號）
+    // 寄件服務另需連線檢查額度，限制同時進行的註冊數，保留連線給其他請求。
+    let _slot = SIGNUPS.try_acquire().map_err(|_| ApiError::TooMany)?;
+    sqlx::query("SELECT members.release_expired_signup($1, $2)")
+        .bind(&username).bind(&email_hash).execute(&state.pool).await?;
+
+    // 同一個 Email 已註冊：直接告訴使用者（每個 IP 每小時最多試 5 次，又有 Turnstile，不容易拿來大量查詢）
     let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM members.accounts WHERE email_hash = $1)")
         .bind(&email_hash)
         .fetch_one(&state.pool)
         .await?;
     if taken {
         event(&state, None, "signup_dup_email", ip, json!({})).await?;
-        return Ok(Json(json!({ "ok": true })));
+        return Err(ApiError::Conflict("這個 Email 已經註冊過了，請使用另一個 Email"));
     }
     let hash = password::hash(req.password).await?;
+    let mut tx = state.pool.begin().await?;
     let id: Option<i64> = sqlx::query_scalar(
         r"INSERT INTO members.accounts (username, password_hash, email_hash, signup_ip_hash,
               perm_alive_new, perm_alive_old, perm_del_expired, perm_del_self, perm_del_mod, perm_del_unknown, perm_images, perm_board)
@@ -322,14 +330,12 @@ pub async fn signup(State(state): State<AppState>, ClientIp(ip): ClientIp, Json(
     .bind(s.bool("member.default.del_unknown"))
     .bind(s.bool("member.default.images"))
     .bind(s.bool("member.default.board"))
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some(id) = id else { return Err(ApiError::Conflict("這個帳號已經有人使用")) };
-    if let Err(e) = issue_email_token(&state, id, &email, &username).await {
-        // 寄不出去：取消這次註冊，讓使用者可以重試
-        sqlx::query("DELETE FROM members.accounts WHERE id = $1 AND email_verified_at IS NULL").bind(id).execute(&state.pool).await?;
-        return Err(e);
-    }
+    // 寄送錯誤直接回滾，不需要給會員服務刪除帳號的權限。
+    issue_email_token(&state, &mut tx, id, &email, &username).await?;
+    tx.commit().await?;
     event(&state, Some(id), "signup", ip, json!({})).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -352,7 +358,18 @@ pub async fn verify(State(state): State<AppState>, ClientIp(ip): ClientIp, Json(
     .bind(token_hash(&req.token))
     .fetch_optional(&state.pool)
     .await?;
-    let Some(id) = id else { return Err(ApiError::BadRequest("連結無效或已過期，請重新申請驗證信")) };
+    let Some(id) = id else {
+        let already_verified: bool = sqlx::query_scalar(
+            r"SELECT EXISTS (
+                 SELECT 1 FROM members.email_tokens t JOIN members.accounts a ON a.id = t.member_id
+                  WHERE t.token_hash = $1 AND t.used_at IS NOT NULL AND a.email_verified_at IS NOT NULL)",
+        )
+        .bind(token_hash(&req.token)).fetch_one(&state.pool).await?;
+        if already_verified {
+            return Ok(Json(json!({ "ok": true, "already_verified": true })));
+        }
+        return Err(ApiError::BadRequest("連結無效或已過期，請重新申請驗證信"));
+    };
     event(&state, Some(id), "email_verified", ip, json!({})).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -366,7 +383,7 @@ pub struct ResendReq {
 
 /// 重寄驗證信：要同時提供帳號與註冊時的 Email（我們沒存 Email，只能比對雜湊）
 pub async fn resend(State(state): State<AppState>, ClientIp(ip): ClientIp, Json(req): Json<ResendReq>) -> ApiResult<Json<Value>> {
-    let ipk = ip.map(|i| i.to_string()).unwrap_or_default();
+    let ipk = ip.map(crate::limiter::ip_key).unwrap_or_default();
     if !state.limiter.check(&format!("resend:{ipk}"), 3, std::time::Duration::from_secs(3600)) {
         return Err(ApiError::TooMany);
     }
@@ -383,7 +400,10 @@ pub async fn resend(State(state): State<AppState>, ClientIp(ip): ClientIp, Json(
         .fetch_optional(&state.pool)
         .await?;
         if let Some(id) = id {
-            issue_email_token(&state, id, &email, &username).await?;
+            let _slot = SIGNUPS.try_acquire().map_err(|_| ApiError::TooMany)?;
+            let mut tx = state.pool.begin().await?;
+            issue_email_token(&state, &mut tx, id, &email, &username).await?;
+            tx.commit().await?;
         }
     }
     // 不論是否符合都回同樣的結果（不透露帳號與 Email 的對應）
@@ -401,7 +421,7 @@ pub struct LoginReq {
 const BAD_LOGIN: &str = "帳號或密碼錯誤，或帳號暫時鎖定";
 
 pub async fn login(State(state): State<AppState>, ClientIp(ip): ClientIp, headers: HeaderMap, Json(req): Json<LoginReq>) -> ApiResult<Response> {
-    let ipk = ip.map(|i| i.to_string()).unwrap_or_default();
+    let ipk = ip.map(crate::limiter::ip_key).unwrap_or_default();
     if !state.limiter.check(&format!("mlogin:{ipk}"), 10, std::time::Duration::from_secs(60))
         || !state.limiter.check("mlogin:*", 300, std::time::Duration::from_secs(60))
     {
@@ -497,6 +517,26 @@ async fn issue_recovery_codes(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id
     Ok(codes)
 }
 
+async fn activate_enrollment(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, member_id: i64, token: &[u8], enc: &[u8], step: i64) -> ApiResult<()> {
+    let updated = sqlx::query(
+        "UPDATE members.accounts SET totp_enc = $2, totp_last_step = $3, status = CASE WHEN status = 'pending' THEN 'active' ELSE status END, last_login_at = now()
+         WHERE id = $1 AND totp_enc IS NULL AND status <> 'blocked' AND email_verified_at IS NOT NULL
+           AND EXISTS (SELECT 1 FROM members.sessions WHERE member_id = $1 AND stage = 'enroll' AND token_hash = $4 AND pending_totp_enc = $2)",
+    )
+    .bind(member_id)
+    .bind(enc)
+    .bind(step)
+    .bind(token)
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError::Conflict("驗證器已設定或設定階段已失效，請重新登入"));
+    }
+    sqlx::query("DELETE FROM members.sessions WHERE member_id = $1 AND stage <> 'full'")
+        .bind(member_id).execute(&mut **tx).await?;
+    Ok(())
+}
+
 pub async fn enroll_finish(State(state): State<AppState>, ClientIp(ip): ClientIp, headers: HeaderMap, Json(req): Json<CodeReq>) -> ApiResult<Response> {
     let s = partial(&state, &headers, "enroll").await?;
     let Some(enc) = s.pending_totp_enc.as_deref() else { return Err(ApiError::BadRequest("請先取得 TOTP 設定")) };
@@ -505,14 +545,7 @@ pub async fn enroll_finish(State(state): State<AppState>, ClientIp(ip): ClientIp
         return Err(ApiError::Unauthorized("驗證碼錯誤"));
     };
     let mut tx = state.pool.begin().await?;
-    sqlx::query(
-        "UPDATE members.accounts SET totp_enc = $2, totp_last_step = $3, status = CASE WHEN status = 'pending' THEN 'active' ELSE status END, last_login_at = now() WHERE id = $1",
-    )
-    .bind(s.member_id)
-    .bind(enc)
-    .bind(step as i64)
-    .execute(&mut *tx)
-    .await?;
+    activate_enrollment(&mut tx, s.member_id, &s.token_hash, enc, step as i64).await?;
     let codes = issue_recovery_codes(&mut tx, s.member_id).await?;
     tx.commit().await?;
     event(&state, Some(s.member_id), "totp_enrolled", ip, json!({})).await?;
@@ -637,6 +670,9 @@ mod tests {
     #[test]
     fn inputs() {
         assert!(valid_username("abc_123"));
+        assert!(!valid_username("abcd"), "少於 5 個字");
+        assert!(valid_username("abcde"));
+        assert!(!valid_username(&"a".repeat(21)));
         assert!(!valid_username("Ab"));
         assert!(!valid_username("abc-def"));
         assert_eq!(normalize_email(" Foo@Example.COM "), Some("foo@example.com".into()));
@@ -645,4 +681,108 @@ mod tests {
         assert!(normalize_email("a b@c.com").is_none());
         assert!(normalize_email("a@c.com, b@d.com").is_none());
     }
+}
+
+#[tokio::test]
+async fn only_one_enrollment_can_activate_and_expired_signup_is_reusable() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("PINTT_TEST_DB") else { return Ok(()) };
+    assert!(url.contains("@127.0.0.1:") || url.contains("@localhost:"));
+    let pool = sqlx::PgPool::connect(&url).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM meta.test_database").execute(&mut *tx).await?;
+    sqlx::query("SET LOCAL ROLE pintt_member").execute(&mut *tx).await?;
+    const INSERT: &str = "INSERT INTO members.accounts(username,password_hash,email_hash,created_at,
+        perm_alive_new,perm_alive_old,perm_del_expired,perm_del_self,perm_del_mod,perm_del_unknown,perm_images,perm_board)
+        VALUES ('signup_test','test',decode('13','hex'),now()-interval '25 hours',true,true,true,false,false,false,true,true) RETURNING id";
+    sqlx::query(INSERT).execute(&mut *tx).await?;
+    sqlx::query("SELECT members.release_expired_signup('signup_test',decode('13','hex'))").execute(&mut *tx).await?;
+    let id: i64 = sqlx::query_scalar(INSERT).fetch_one(&mut *tx).await?;
+    sqlx::query("UPDATE members.accounts SET email_verified_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
+    for i in [1u8,2] {
+        sqlx::query("INSERT INTO members.sessions(token_hash,member_id,stage,pending_totp_enc) VALUES ($1,$2,'enroll',$1)")
+            .bind(vec![i]).bind(id).execute(&mut *tx).await?;
+    }
+    assert!(activate_enrollment(&mut tx,id,&[1],&[1],1).await.is_ok());
+    assert!(matches!(activate_enrollment(&mut tx,id,&[2],&[2],2).await,Err(ApiError::Conflict(_))));
+    assert_eq!(sqlx::query_scalar::<_, Vec<u8>>("SELECT totp_enc FROM members.accounts WHERE id=$1").bind(id).fetch_one(&mut *tx).await?, vec![1]);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM members.sessions WHERE member_id=$1").bind(id).fetch_one(&mut *tx).await?, 0);
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_authorized_cold_articles_can_supply_backup_images() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("PINTT_TEST_DB") else { return Ok(()) };
+    assert!(url.contains("@127.0.0.1:") || url.contains("@localhost:"));
+    let owner = sqlx::PgPool::connect(&url).await?;
+    sqlx::query("SELECT 1 FROM meta.test_database").execute(&owner).await?;
+    const BOARD: &str = "TestColdImg";
+    const PID: &str = "M.1794260834.A.009";
+    let sha = vec![79u8; 32];
+    let mut tx = owner.begin().await?;
+    sqlx::raw_sql(r#"
+        INSERT INTO archive.boards(name) VALUES ('TestColdImg');
+        INSERT INTO ops.archive_pending(board,month,ptt_id,entry)
+        VALUES ('TestColdImg','2026-11-01','M.1794260834.A.009','{}');
+        INSERT INTO ops.archive_cache(kind,board,key,data,bytes)
+        VALUES ('article','TestColdImg','M.1794260834.A.009',
+            '{"id":424245,"author":"fixture (Example)","state":"public","links":["https://images.example/test-cold.png"]}',111);
+    "#).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO archive.images(sha256,mime,width,height,bytes,original_bytes,compressed,storage_key)
+                  VALUES ($1,'image/png',1,1,4,4,false,'fixture-cold.png')")
+        .bind(&sha).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO archive.image_sources(url,host,status,image_sha256)
+                  VALUES ('https://images.example/test-cold.png','images.example','stored',$1)")
+        .bind(&sha).execute(&mut *tx).await?;
+    let id: i64 = sqlx::query_scalar("INSERT INTO members.accounts(username,password_hash,email_hash,status,
+        perm_alive_new,perm_alive_old,perm_del_expired,perm_del_self,perm_del_mod,perm_del_unknown,perm_images,perm_board)
+        VALUES ('cold_image_fixture','test',decode('8345','hex'),'active',true,true,true,false,false,false,true,true) RETURNING id")
+        .fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+
+    let tmp = std::env::temp_dir().join(format!("pintt-cold-image-{}", std::process::id()));
+    tokio::fs::create_dir_all(&tmp).await?;
+    tokio::fs::write(tmp.join("fixture-cold.png"), [1u8, 2, 3, 4]).await?;
+    let pool = sqlx::postgres::PgPoolOptions::new().after_connect(|conn, _| Box::pin(async move {
+        sqlx::query("SET ROLE pintt_member").execute(conn).await?;
+        Ok(())
+    })).connect(&url).await?;
+    let cipher = std::sync::Arc::new(pintt_common::crypto::Cipher::from_key(&[77; 32])?);
+    let state = crate::AppState {
+        live: pintt_common::settings::Live::start(pool.clone()).await?,
+        cfg: std::sync::Arc::new(crate::Config {
+            cookie_name: "test".into(), cookie_secure: false, trust_proxy: false,
+            allowed_origins: vec![], image_dir: tmp.clone(), cache_dir: tmp.clone(),
+        }),
+        limiter: Default::default(), pool,
+        hash_key: Default::default(), totp_cipher: cipher.clone(), secrets_cipher: cipher.clone(),
+        request_cipher: cipher, http: reqwest::Client::new(),
+    };
+    let member = || Member { id, username: "cold_image_fixture".into(), token_hash: vec![] };
+    let get = || crate::images::cold_image(State(state.clone()), member(),
+        axum::extract::Path((BOARD.into(), PID.into(), hex::encode(&sha))));
+    let result = get().await.unwrap();
+    assert_eq!(result.status(), axum::http::StatusCode::OK);
+    assert_eq!(axum::body::to_bytes(result.into_body(), 16).await?.as_ref(), &[1, 2, 3, 4]);
+    assert!(matches!(crate::images::image(State(state.clone()), member(), axum::extract::Path(hex::encode(&sha))).await, Err(ApiError::NotFound)));
+    sqlx::query("UPDATE members.accounts SET perm_board=false WHERE id=$1").bind(id).execute(&owner).await?;
+    assert!(matches!(get().await, Err(ApiError::NotFound)));
+    sqlx::query("UPDATE members.accounts SET perm_board=true WHERE id=$1").bind(id).execute(&owner).await?;
+    sqlx::query("INSERT INTO archive.hidden_evicted VALUES (424245)").execute(&owner).await?;
+    assert!(matches!(get().await, Err(ApiError::NotFound)));
+    sqlx::query("DELETE FROM archive.hidden_evicted WHERE article_id=424245").execute(&owner).await?;
+    sqlx::query("INSERT INTO ops.archive_gone(board,ptt_id) VALUES($1,$2)").bind(BOARD).bind(PID).execute(&owner).await?;
+    assert!(matches!(get().await, Err(ApiError::NotFound)));
+    sqlx::raw_sql("
+        DELETE FROM ops.archive_gone WHERE board='TestColdImg';
+        DELETE FROM ops.archive_cache WHERE board='TestColdImg';
+        DELETE FROM ops.archive_pending WHERE board='TestColdImg';
+        DELETE FROM archive.boards WHERE name='TestColdImg';
+        DELETE FROM members.accounts WHERE username='cold_image_fixture';
+        DELETE FROM archive.image_sources WHERE host='images.example';
+    ").execute(&owner).await?;
+    sqlx::query("DELETE FROM archive.images WHERE sha256=$1").bind(&sha).execute(&owner).await?;
+    tokio::fs::remove_file(tmp.join("fixture-cold.png")).await?;
+    tokio::fs::remove_dir(tmp).await?;
+    Ok(())
 }

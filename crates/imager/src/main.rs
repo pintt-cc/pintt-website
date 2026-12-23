@@ -3,14 +3,19 @@
 //! - 一般版（std）：200KB 以上轉 WebP、長邊 2048
 //! - 爆文高畫質版（hq）：文章爆了之後重新抓，原始畫質、上限 5MB
 //! - 空檔時把舊規格的圖重新壓縮
+//! - 公開首頁卡片的縮圖（`thumbs.rs`）
 
 mod db;
 mod dedup;
 mod net;
+mod preview;
+mod preview_media;
+mod shortlink;
 mod process;
 mod s3;
 mod store;
 mod target;
+mod thumbs;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -74,7 +79,7 @@ async fn main() -> Result<()> {
         Err(_) => None,
     };
     let live = settings::Live::start(pool.clone()).await?;
-    let ctx = Ctx { http: net::client(allow.clone())?, catch_http: net::catch_client()?, pool, allow, stores: store::Stores::new(local), secrets, live, cooldown: Default::default() };
+    let ctx = Ctx { http: net::client(allow.clone(), live.clone())?, catch_http: net::catch_client()?, pool, allow, stores: store::Stores::new(local), secrets, live, cooldown: Default::default() };
     if let Err(e) = refresh_remote(&ctx).await {
         warn!(error = %e, "物件儲存設定錯誤，先只用本機");
     }
@@ -89,6 +94,9 @@ async fn main() -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     tokio::select! {
         r = run(&ctx) => r,
+        _ = preview::run(&ctx) => Ok(()),
+        _ = shortlink::run(&ctx) => Ok(()),
+        _ = thumbs::run(&ctx) => Ok(()),
         _ = term.recv() => { info!("收到 SIGTERM，結束"); Ok(()) }
         _ = tokio::signal::ctrl_c() => { info!("收到 SIGINT，結束"); Ok(()) }
     }
@@ -102,7 +110,7 @@ async fn run(ctx: &Ctx) -> Result<()> {
     let mut recompress_done = false;
     let mut dedup_done = false;
     let mut migrate_done = false;
-    // 冷備份：上次檢查「可以從本機／R2 刪掉」的圖是什麼時候；還有剩就不等
+    // 冷儲存：上次檢查「可以從本機／R2 刪掉」的圖是什麼時候；還有剩就不等
     let mut last_evict: Option<Instant> = None;
     let mut evict_more = false;
     let mut last_purge: Option<Instant> = None;
@@ -155,6 +163,8 @@ async fn run(ctx: &Ctx) -> Result<()> {
             last_purge = Some(Instant::now());
             // 也重新檢查是否有要搬的圖（例如搬回本機時因空間不足暫停過）
             migrate_done = false;
+            // 重新壓縮：上次整批讀不到而暫停的再試一次（沒有要處理的只是一次空查詢）
+            recompress_done = false;
             purge_skipped(ctx, &last_skip).await;
             let days = ctx.live.get().int("imager.dedup.trash_days") as u32;
             for st in ctx.stores.all() {
@@ -227,14 +237,14 @@ async fn run(ctx: &Ctx) -> Result<()> {
                     continue;
                 }
             }
-            // 空檔：已打包到異地、超過保留天數的圖，從本機／R2 刪掉（只留冷備份）
+            // 空檔：已打包到冷儲存、超過保留天數的圖，從本機／R2 刪掉（只留冷儲存）
             if evict_more || last_evict.is_none_or(|t| t.elapsed() >= Duration::from_secs(600)) {
                 last_evict = Some(Instant::now());
                 match evict_batch(ctx).await {
                     Ok(more) => evict_more = more,
                     Err(e) => {
                         evict_more = false;
-                        warn!(error = %e, "移到冷備份失敗");
+                        warn!(error = %e, "移到冷儲存失敗");
                     }
                 }
                 if evict_more {
@@ -258,7 +268,12 @@ async fn run(ctx: &Ctx) -> Result<()> {
             continue;
         }
         let mut stats: HashMap<String, u32> = HashMap::new();
-        for job in jobs {
+        for mut job in jobs {
+            match db::begin_attempt(&ctx.pool, &mut job).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => { warn!(error = %e, "記錄處理次數失敗"); continue; }
+            }
             let label = match handle(ctx, &job, &mut last_hit).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -278,6 +293,9 @@ async fn run(ctx: &Ctx) -> Result<()> {
 fn backoff_minutes(base: i64, streak: u32) -> i64 {
     base.saturating_mul(1i64 << streak.saturating_sub(1).min(16)).min(1440)
 }
+
+#[cfg(test)]
+mod move_tests;
 
 #[cfg(test)]
 mod backoff_tests {
@@ -328,11 +346,13 @@ async fn pace(host: &str, gap: Duration, last_hit: &mut HashMap<String, Instant>
 
 enum Done {
     Stored([u8; 32], process::Output, String),
+    /// 壓縮後仍超過上限
+    TooLarge(String),
     Undecodable(String),
 }
 
 /// 處理 + 寫入儲存（CPU／IO 密集，在 blocking 執行緒跑）。
-/// 解碼／壓不到上限 → Undecodable（終結）；寫入失敗 → Err（租約到期後重試）。
+/// 壓縮後仍超過上限 → TooLarge、無法解碼 → Undecodable（都是終結）；寫入失敗 → Err（租約到期後重試）。
 async fn process_and_store(
     store: Arc<dyn BlobStore>,
     bytes: Vec<u8>,
@@ -342,6 +362,7 @@ async fn process_and_store(
     tokio::task::spawn_blocking(move || -> Result<Done> {
         let out = match process::process(&bytes, kind, &profile) {
             Ok(o) => o,
+            Err(e) if e.downcast_ref::<process::OverCap>().is_some() => return Ok(Done::TooLarge(e.to_string())),
             Err(e) => return Ok(Done::Undecodable(format!("無法處理：{e}"))),
         };
         let sha: [u8; 32] = Sha256::digest(&out.bytes).into();
@@ -356,6 +377,18 @@ async fn handle(ctx: &Ctx, job: &db::Job, last_hit: &mut HashMap<String, Instant
     let candidates = match target::resolve(&job.url, &job.host) {
         target::Target::Fetch(u) => vec![u],
         target::Target::FetchAny(v) => v,
+        // ibb.co 這種「一張圖一個網頁」：抓網頁讀 og:image，記下真正的圖片網址（網站用它顯示原圖），再照一般圖片抓
+        target::Target::OgImage(page) => match preview::og_image(&ctx.http, page).await {
+            Ok(Some(img)) => {
+                db::set_direct_url(&ctx.pool, job, img.as_str()).await?;
+                vec![img]
+            }
+            Ok(None) => {
+                db::finish(&ctx.pool, job, "unsupported", Some("網頁裡沒有圖片")).await?;
+                return Ok("unsupported");
+            }
+            Err(e) => anyhow::bail!("讀圖片網頁失敗：{e}"),
+        },
         target::Target::Video => {
             db::finish(&ctx.pool, job, "video", None).await?;
             return Ok("video");
@@ -381,11 +414,18 @@ async fn handle(ctx: &Ctx, job: &db::Job, last_hit: &mut HashMap<String, Instant
 
     let s = ctx.live.get();
     let pause = s.int("imager.rate_limit_pause_minutes");
-    // 後台設定的代抓網域改由 pintt-catch 抓（位址不合法時沿用直接抓；後台存檔時就會擋下）
-    let via = match settings::catch_addr(s.text("imager.catch.addr")) {
-        Ok(Some(a)) if settings::catch_host_matches(s.text("imager.catch.hosts"), &host) => Some(a),
-        _ => None,
-    };
+    // 必須代抓的網域不能因為位址漏填或格式錯誤而改成直連。
+    let via = if !net::direct_host(&fetch_url) || settings::catch_host_matches(s.text("imager.catch.hosts"), &host) {
+        if !matches!(fetch_url.host(), Some(url::Host::Domain(_))) {
+            db::finish(&ctx.pool, job, "unsupported", Some("圖片主機必須是網域名稱")).await?;
+            return Ok("unsupported");
+        }
+        let Ok(Some(addr)) = settings::catch_addr(s.text("imager.catch.addr")) else {
+            db::defer_host(&ctx.pool, job, 15).await?;
+            return Ok("deferred");
+        };
+        Some(addr)
+    } else { None };
     // 暫停記錄分路徑：直接抓被擋不影響透過代抓服務抓，反之亦然
     let key = cooldown_key(&host, via.is_some());
     let cooling = ctx.cooldown.lock().unwrap().get(&key).filter(|(t, _)| *t > Instant::now()).map(|(t, _)| *t);
@@ -480,8 +520,13 @@ async fn handle(ctx: &Ctx, job: &db::Job, last_hit: &mut HashMap<String, Instant
     let target = ctx.stores.primary();
     let (sha, out, key) = match process_and_store(target.clone(), bytes, kind, profile).await? {
         Done::Stored(sha, out, key) => (sha, out, key),
+        Done::TooLarge(err) => {
+            // 壓縮後仍超過上限（高畫質版：保留一般版即可）
+            db::finish(&ctx.pool, job, "too_large", Some(&err)).await?;
+            return Ok("too_large");
+        }
         Done::Undecodable(err) => {
-            // 高畫質版壓不到 5MB：保留一般版即可
+            // 高畫質版處理失敗：保留一般版即可
             let status = if job.variant == db::Variant::Hq { "too_large" } else { "not_image" };
             db::finish(&ctx.pool, job, status, Some(&err)).await?;
             return Ok(if job.variant == db::Variant::Hq { "too_large" } else { "not_image" });
@@ -506,26 +551,66 @@ async fn handle(ctx: &Ctx, job: &db::Job, last_hit: &mut HashMap<String, Instant
 /// 重新壓縮一批舊規格的圖。回傳 true 代表已經全部處理完。
 async fn recompress_batch(ctx: &Ctx) -> Result<bool> {
     let p = process::Profile::standard(&ctx.live.get());
-    let olds = db::old_images(&ctx.pool, p.name, 20).await?;
+    let readable: Vec<String> = ctx.stores.all().iter().map(|s| s.name().to_string()).collect();
+    let olds = db::old_images(&ctx.pool, p.name, &readable, 20).await?;
     if olds.is_empty() {
         info!("舊規格圖片已全部重新壓縮");
         return Ok(true);
     }
-    let (mut replaced, mut freed): (u32, i64) = (0, 0);
+    let st = recompress_images(&ctx.pool, &ctx.stores, p, olds).await?;
+    info!(replaced = st.replaced, freed_kb = st.freed / 1024, unreadable = st.unreadable, "重新壓縮一批");
+    if st.settled == 0 {
+        // 這一批一張都沒處理掉（來源都暫時讀不到）：馬上重跑只會拿到同一批、一直空轉，
+        // 去重、移到冷儲存、搬移都輪不到。先當成做完，每小時的例行檢查會再試
+        warn!(unreadable = st.unreadable, "重新壓縮這一批都讀不到，先讓其他工作進行，一小時後再試");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Recompressed {
+    /// 處理掉（之後不會再被挑出來）的張數：重壓了、不用壓、或確定遺失
+    settled: u32,
+    replaced: u32,
+    freed: i64,
+    /// 來源讀不到、這次沒動的張數
+    unreadable: u32,
+}
+
+/// 重新壓縮一批舊規格的圖。讀不到來源時不馬上標成遺失：
+/// 逾時等暫時失敗直接跳過（下次再試）；確定不存在的，也要這一批有別張讀得到（來源儲存正常）才標。
+async fn recompress_images(pool: &sqlx::PgPool, stores: &store::Stores, p: process::Profile, olds: Vec<db::OldImage>) -> Result<Recompressed> {
+    let mut st = Recompressed::default();
+    let mut read_ok = false;
+    let mut not_found: Vec<db::OldImage> = Vec::new();
     for old in olds {
-        let Some(src) = ctx.stores.by_name(&old.storage) else { continue };
-        let Some(kind) = process::Kind::from_mime(&old.mime) else { continue };
+        let Some(src) = stores.by_name(&old.storage) else {
+            st.unreadable += 1;
+            continue;
+        };
+        let Some(kind) = process::Kind::from_mime(&old.mime) else {
+            // 不認得的格式：不會重壓，標成目前規格免得一直被挑出來
+            db::mark_profile(pool, &old.sha, p.name).await?;
+            st.settled += 1;
+            continue;
+        };
         let k = old.key.clone();
         let bytes = match store::run(src.clone(), move |s| s.get(&k)).await {
             Ok(b) => b,
+            Err(e) if store::is_not_found(&e) => {
+                not_found.push(old);
+                continue;
+            }
             Err(e) => {
-                warn!(key = %old.key, error = %e, "讀不到舊圖，略過");
-                db::mark_profile(&ctx.pool, &old.sha, &format!("{}_missing", p.name)).await?;
+                warn!(key = %old.key, error = %e, "暫時讀不到舊圖，這次先略過");
+                st.unreadable += 1;
                 continue;
             }
         };
+        read_ok = true;
         let before = bytes.len() as i64;
-        let target = ctx.stores.primary();
+        let target = stores.primary();
         match process_and_store(target.clone(), bytes, kind, p).await? {
             Done::Stored(sha, out, key) if sha.as_slice() != old.sha.as_slice() => {
                 if (out.bytes.len() as i64) < before {
@@ -537,24 +622,34 @@ async fn recompress_batch(ctx: &Ctx) -> Result<bool> {
                         key: &key,
                         profile: &p,
                     };
-                    if db::replace_image(&ctx.pool, &old.sha, &img).await? {
+                    if db::replace_image(pool, &old.sha, &img).await? {
                         let k = old.key.clone();
                         store::run(src.clone(), move |s| s.delete(&k)).await?;
-                        freed += before - out.bytes.len() as i64;
+                        st.freed += before - out.bytes.len() as i64;
                     }
-                    replaced += 1;
-                } else if !db::image_exists(&ctx.pool, &sha).await? {
+                    st.replaced += 1;
+                } else if !db::image_exists(pool, &sha).await? {
                     // 沒變小：剛寫的新檔沒人用，刪掉
                     let k = key.clone();
                     store::run(target.clone(), move |s| s.delete(&k)).await?;
                 }
-                db::mark_profile(&ctx.pool, &old.sha, p.name).await?;
+                db::mark_profile(pool, &old.sha, p.name).await?;
             }
-            _ => db::mark_profile(&ctx.pool, &old.sha, p.name).await?,
+            _ => db::mark_profile(pool, &old.sha, p.name).await?,
+        }
+        st.settled += 1;
+    }
+    for old in not_found {
+        if read_ok {
+            warn!(key = %old.key, "舊圖的檔案不見了，標成遺失");
+            db::mark_profile(pool, &old.sha, &format!("{}_missing", p.name)).await?;
+            st.settled += 1;
+        } else {
+            warn!(key = %old.key, "找不到舊圖的檔案（這一批沒有任何一張讀得到，可能是儲存沒掛上），這次先略過");
+            st.unreadable += 1;
         }
     }
-    info!(replaced, freed_kb = freed / 1024, "重新壓縮一批");
-    Ok(false)
+    Ok(st)
 }
 
 /// 讀網站設定與加密的金鑰，更新物件儲存（R2）。回傳 true 代表設定變了。
@@ -653,8 +748,8 @@ async fn check_remote(ctx: &Ctx, conn_changed: bool, configured: bool, account: 
 
 /// 把既有圖片搬到目前的存放位置（本機 → R2，或 R2 → 本機）：
 /// 寫入 → 確認大小 → 改資料庫 → 刪原處的檔。回傳 true 代表搬完（或不需要搬）。
-/// 已打包上傳到異地（備份服務回讀驗證過）、而且建立超過 imager.local_keep_days 天的圖：
-/// 先把資料庫標成 storage = 'offsite'，再從本機／R2 刪檔。之後要看時由備份服務從異地取回。
+/// 已打包上傳到冷儲存（備份服務回讀驗證過）、而且建立超過 imager.local_keep_days 天的圖：
+/// 先把資料庫標成 storage = 'offsite'，再從本機／R2 刪檔。之後要看時由備份服務從冷儲存取回。
 /// 回傳是否還有剩。0 天 = 不啟用（圖片一直留在本機／R2）。
 async fn evict_batch(ctx: &Ctx) -> Result<bool> {
     let days = ctx.live.get().int("imager.local_keep_days");
@@ -673,12 +768,12 @@ async fn evict_batch(ctx: &Ctx) -> Result<bool> {
             let k = key.clone();
             // 刪檔失敗只會留下一個沒人用的檔，不影響資料
             if let Err(e) = store::run(st, move |s| s.delete(&k)).await {
-                warn!(key = %key, error = %e, "刪除已移到冷備份的圖片檔失敗");
+                warn!(key = %key, error = %e, "刪除已移到冷儲存的圖片檔失敗");
             }
             n += 1;
         }
     }
-    info!(n, days, "已把舊圖片移到冷備份（只留在異地）");
+    info!(n, days, "已把舊圖片從本機刪除（只留在冷儲存）");
     Ok(batch.len() == 100)
 }
 
@@ -701,20 +796,64 @@ async fn migrate_batch(ctx: &Ctx) -> Result<bool> {
     };
     let batch = db::images_in_storage(&ctx.pool, from.name(), 20).await?;
     if batch.is_empty() {
-        info!(to = to.name(), "既有圖片已全部搬到目前的存放位置");
+        match db::move_waiting(&ctx.pool, from.name()).await? {
+            0 => info!(to = to.name(), "既有圖片已全部搬到目前的存放位置"),
+            n => info!(to = to.name(), waiting = n, "能搬的圖片都搬了；還有來源暫時讀不到的，稍後重試"),
+        }
         return Ok(true);
     }
-    let (mut moved, mut bytes) = (0u32, 0u64);
+    let st = move_images(&ctx.pool, from.clone(), to.clone(), batch).await?;
+    info!(moved = st.moved, mb = st.bytes >> 20, deferred = st.deferred, missing = st.missing, from = from.name(), to = to.name(), "搬移一批圖片");
+    Ok(false)
+}
+
+/// 搬移時來源讀不到，第 fails 次失敗後等幾分鐘再試：10 分鐘起、每次加倍、最長 6 小時
+fn move_wait_minutes(fails: i32) -> i64 {
+    (10i64 << (fails.clamp(1, 7) - 1)).min(360)
+}
+
+/// 確定不存在要「連續」看到幾次才標成遺失（中間有逾時或來源儲存異常就重算）
+const MISSING_AFTER: i32 = 3;
+
+#[derive(Debug, Default, PartialEq)]
+struct MoveStat {
+    moved: u32,
+    bytes: u64,
+    /// 來源讀不到、過一段時間再試的
+    deferred: u32,
+    /// 確定遺失、標記後不再處理的
+    missing: u32,
+}
+
+/// 把一批圖從 from 搬到 to。來源讀不到時：
+/// - 逾時、連線失敗、5xx 等：記一次失敗，過一段時間再試（10 分鐘起、最長 6 小時），不會標成遺失，也不擋後面的圖；
+/// - 確定不存在（本機沒有檔、物件儲存回 404）：要有證據顯示來源儲存本身正常（同一批有讀到別張，
+///   或另外抽幾張最新的讀得到），而且連續看到 MISSING_AFTER 次，才標成遺失。
+///   整個儲存沒掛上或指錯地方時每一張都「不存在」，那種情況一律當成暫時失敗。
+async fn move_images(pool: &sqlx::PgPool, from: Arc<dyn BlobStore>, to: Arc<dyn BlobStore>, batch: Vec<(Vec<u8>, String)>) -> Result<MoveStat> {
+    let mut st = MoveStat::default();
+    let mut not_found: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut read_ok = false;
+    let shas: Vec<Vec<u8>> = batch.iter().map(|(s, _)| s.clone()).collect();
     for (sha, key) in batch {
         let k = key.clone();
         let data = match store::run(from.clone(), move |s| s.get(&k)).await {
             Ok(d) => d,
+            Err(e) if store::is_not_found(&e) => {
+                not_found.push((sha, key));
+                continue;
+            }
             Err(e) => {
-                warn!(key = %key, error = %e, "原處讀不到，略過");
-                db::mark_missing(&ctx.pool, &sha).await?;
+                let fails = db::move_fails(pool, &sha).await? + 1;
+                let wait = move_wait_minutes(fails);
+                warn!(key = %key, error = %e, fails, wait_minutes = wait, "原處暫時讀不到，稍後再試");
+                // 暫時失敗會打斷「連續確定不存在」的計數
+                db::move_failed(pool, &sha, &format!("{e:#}"), wait, db::MoveMiss::Transient).await?;
+                st.deferred += 1;
                 continue;
             }
         };
+        read_ok = true;
         let len = data.len() as u64;
         let k = key.clone();
         let size = store::run(to.clone(), move |s| {
@@ -725,13 +864,46 @@ async fn migrate_batch(ctx: &Ctx) -> Result<bool> {
         if size != len {
             anyhow::bail!("寫入後大小不符：{key}（原處 {len}、新位置 {size}）");
         }
-        if db::set_storage(&ctx.pool, &sha, to.name()).await? {
+        if db::set_storage(pool, &sha, to.name()).await? {
             let k = key.clone();
             store::run(from.clone(), move |s| s.delete(&k)).await?;
-            moved += 1;
-            bytes += len;
+            st.moved += 1;
+            st.bytes += len;
+        }
+        db::move_settled(pool, &sha).await?;
+    }
+    if not_found.is_empty() {
+        return Ok(st);
+    }
+    // 來源儲存本身正常嗎？這一批有讀到別張就算；沒有的話另外抽幾張最新的讀讀看
+    let mut healthy = read_ok;
+    if !healthy {
+        for k in db::probe_keys(pool, from.name(), &shas, 3).await? {
+            if store::run(from.clone(), move |s| s.get(&k)).await.is_ok() {
+                healthy = true;
+                break;
+            }
         }
     }
-    info!(moved, mb = bytes >> 20, from = from.name(), to = to.name(), "搬移一批圖片");
-    Ok(false)
+    for (sha, key) in not_found {
+        let wait = move_wait_minutes(db::move_fails(pool, &sha).await? + 1);
+        // 來源儲存可能有問題時不算數，連續次數也歸零（那不是這張圖的問題）
+        let (miss, note) = if healthy {
+            (db::MoveMiss::NotFound, "原處沒有這個檔")
+        } else {
+            (db::MoveMiss::Unverified, "原處沒有這個檔（來源儲存可能沒掛上）")
+        };
+        let (fails, seen) = db::move_failed(pool, &sha, note, wait, miss).await?;
+        // 要在來源儲存正常的情況下「連續」MISSING_AFTER 次都確定不存在才標；之前的逾時不算在裡面
+        if healthy && seen >= MISSING_AFTER {
+            warn!(key = %key, fails, seen, "原處確定沒有這個檔，標成遺失");
+            db::mark_missing(pool, &sha).await?;
+            db::move_settled(pool, &sha).await?;
+            st.missing += 1;
+        } else {
+            warn!(key = %key, fails, seen, healthy, wait_minutes = wait, "原處找不到檔案，稍後再確認");
+            st.deferred += 1;
+        }
+    }
+    Ok(st)
 }

@@ -63,6 +63,57 @@ pub const BOARD_NAMES: &[(&str, &str)] = &[
     ("DigiCurrency", "數位貨幣"),
     ("Option", "期權"),
     ("Finance", "金融"),
+    // 板主把看板標題改成暱稱或公告的（2026-12-21 檢查）
+    ("SET", "三立"),
+    ("FTV", "民視"),
+    ("NBA", "NBA"),
+    ("NBAEasyChat", "NBA閒聊"),
+    ("NBA_Fantasy", "NBA範特西"),
+    ("Celtics", "塞爾提克"),
+    ("Cavaliers", "騎士"),
+    ("Kings", "國王"),
+    ("MiamiHeat", "熱火"),
+    ("LaClippers", "快艇"),
+    ("PACERS", "溜馬"),
+    ("Rockets", "火箭"),
+    ("Mavericks", "獨行俠"),
+    ("G-S-WARRIORS", "勇士"),
+    ("NFL", "美式足球"),
+    ("Liverpool", "利物浦"),
+    ("Arsenal", "兵工廠"),
+    ("RealMadrid", "皇馬"),
+    ("Billiard", "撞球"),
+    ("Road_Running", "跑步"),
+    ("CheerGirlsTW", "啦啦隊"),
+    ("Steam", "Steam"),
+    ("PlayStation", "PlayStation"),
+    ("NSwitch", "Switch"),
+    ("WOW", "魔獸世界"),
+    ("FATE_GO", "FGO"),
+    ("PathofExile", "流亡黯道"),
+    ("DMM_GAMES", "DMM遊戲"),
+    ("EAseries", "EA"),
+    ("SakuraMiko", "櫻巫女"),
+    ("iOS", "iOS"),
+    ("AI", "AI"),
+    ("CVS", "超商"),
+    ("MobilePay", "行動支付"),
+    ("PttEarnMoney", "賺錢"),
+    ("CarShop", "汽車買賣"),
+    ("shoes", "鞋"),
+    ("Coffee", "咖啡"),
+    ("cat", "貓"),
+    ("Christianity", "基督教"),
+    ("regimen", "養生"),
+    ("Palmar_Drama", "布袋戲"),
+    ("KoreanPop", "韓樂"),
+    ("Jolin", "蔡依林"),
+    ("Thailand", "泰國"),
+    ("MACAU", "澳門"),
+    ("TY_Research", "颱風"),
+    ("Psychiatry", "精神"),
+    ("J-PopStation", "日本音樂"),
+    ("HBL", "HBL"),
 ];
 
 /// 看板的中文名稱；不在表上回傳 None
@@ -79,6 +130,7 @@ mod tests {
         assert_eq!(zh_name("Gossiping"), Some("八卦"));
         assert_eq!(zh_name("gossiping"), Some("八卦"));
         assert_eq!(zh_name("NoSuchBoard"), None);
+        assert_eq!(zh_name("SET"), Some("三立"));
         let mut names: Vec<_> = BOARD_NAMES.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
         names.sort();
         let n = names.len();

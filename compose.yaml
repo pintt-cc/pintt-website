@@ -51,7 +51,7 @@ services:
     volumes:
       - ./db/migrate.sh:/migrate.sh:ro
       - ./db/migrations:/migrations:ro
-    secrets: [db_owner_pw, db_crawler_pw, db_public_pw, db_imager_pw, db_admin_pw, db_notifier_pw, db_member_pw, db_backup_pw]
+    secrets: [db_owner_pw, db_crawler_pw, db_public_pw, db_imager_pw, db_admin_pw, db_notifier_pw, db_member_pw, db_backup_pw, db_seo_pw]
     networks: [backend]
 
   crawler:
@@ -87,12 +87,18 @@ services:
       # 圖片儲存後端；之後換地方存時改這裡（目前只有 local）
       IMAGE_STORE: local
       IMAGE_DIR: /data/images
+      # 公開首頁卡片的縮圖（public-api 唯讀掛載）
+      THUMB_DIR: /data/thumbs
+      # 從冷儲存取回的圖（備份服務寫，這裡唯讀；做梗圖牆縮圖用）
+      IMAGE_CACHE_DIR: /data/image-cache
       # 解開資料庫裡加密的 R2 金鑰
       SECRETS_KEY_FILE: /run/secrets/secrets_key
       RUST_LOG: info
     secrets: [db_imager_pw, secrets_key]
     volumes:
       - images:/data/images
+      - thumbs:/data/thumbs
+      - image-cache:/data/image-cache:ro
     # 解碼大圖需要記憶體，但要設上限避免拖垮主機
     mem_limit: 1g
     pids_limit: 64
@@ -114,6 +120,8 @@ services:
       TOTP_KEY_FILE: /run/secrets/totp_key
       SECRETS_KEY_FILE: /run/secrets/secrets_key
       AGENT_SOCKET: /run/pintt-ops/agent.sock
+      # 梗圖牆縮圖（唯讀）
+      THUMB_DIR: /data/thumbs
       LISTEN: 0.0.0.0:8081
       # 只信任 admin-web（Caddy）設定的 X-Real-IP
       TRUST_PROXY: "true"
@@ -122,6 +130,7 @@ services:
     secrets: [db_admin_pw, ip_key, totp_key, secrets_key]
     volumes:
       - ops-sock:/run/pintt-ops
+      - thumbs:/data/thumbs:ro
     mem_limit: 512m
     pids_limit: 64
     # 只在內部網路：連不到外網，也沒有對外連接埠；之後由後台前端的反向代理接進來
@@ -144,6 +153,9 @@ services:
       # 公開站（內網預覽）
       - "${ADMIN_BIND_LAN}:9444:9444"
       - "${ADMIN_BIND_TS}:9444:9444"
+      # pintt-viewer（內網預覽）
+      - "${ADMIN_BIND_LAN}:9445:9445"
+      - "${ADMIN_BIND_TS}:9445:9445"
     networks: [backend, edge]
 
   # 公開站 API：資料庫角色 pintt_public 只能讀 pub.* 視圖、寫瀏覽紀錄
@@ -163,8 +175,12 @@ services:
       # 只有 public-web 會連進來，信任它轉交的 X-Real-IP
       TRUST_PROXY: "true"
       LISTEN: 0.0.0.0:8082
+      # 卡片縮圖（imager 產生，這裡唯讀）
+      THUMB_DIR: /data/thumbs
       RUST_LOG: info
     secrets: [db_public_pw, ip_key]
+    volumes:
+      - thumbs:/data/thumbs:ro
     mem_limit: 256m
     pids_limit: 64
     networks: [backend]
@@ -211,6 +227,17 @@ services:
     tmpfs: ["/tmp", "/app/.next/cache:mode=1777"]
     mem_limit: 384m
     pids_limit: 64
+    networks: [backend]
+
+  # pintt-viewer（瀏覽 App）：只有靜態檔。映像檔由另一個專案 pintt-viewer 建置（docker build -t pintt-viewer-web:dev .），
+  # 這裡不建置。沒有這個映像檔、或不想用時不必啟動：其他服務不依賴它，viewer 網域會回 502。
+  viewer-web:
+    <<: *hardened
+    image: pintt-viewer-web:dev
+    user: "65532:65532"
+    tmpfs: [/tmp]
+    mem_limit: 64m
+    pids_limit: 32
     networks: [backend]
 
   # 維運代理：唯一能碰 Docker 的元件。沒有網路，只透過 ops-sock 這個 Unix socket 提供：
@@ -287,9 +314,36 @@ services:
     pids_limit: 32
     networks: [backend, egress]
 
+  # SEO：新公開文章通知搜尋引擎（IndexNow）、Claude Haiku 主題標註
+  seo:
+    <<: *hardened
+    build: { context: ., target: seo, args: *build_args }
+    image: pintt-seo:dev
+    user: "65532:65532"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      DB_HOST: db
+      DB_NAME: pintt
+      DB_USER: pintt_seo
+      DB_PASSWORD_FILE: /run/secrets/db_seo_pw
+      # 解開資料庫裡加密的 Anthropic 金鑰
+      SECRETS_KEY_FILE: /run/secrets/secrets_key
+      # 梗圖縮圖（給 AI 讀圖上的文字）
+      THUMB_DIR: /data/thumbs
+      RUST_LOG: info
+    volumes:
+      - thumbs:/data/thumbs:ro
+    secrets: [db_seo_pw, secrets_key]
+    # 批次結果一次下載（5,000 篇約 15MB）
+    mem_limit: 256m
+    pids_limit: 32
+    networks: [backend, egress]
+
   # Cloudflare Tunnel（選用）：讓外面經由 Cloudflare 連到公開站，主機不用開任何連接埠。
   # 預設不啟動；執行 scripts/setup-tunnel.sh 填入 token 後才會啟用（.env 的 COMPOSE_PROFILES=tunnel）。
-  # Cloudflare 後台的 Public Hostname：公開網域 → http://admin-web:8080；後台網域（一定要先加 Access）→ http://admin-web:8081
+  # Cloudflare 後台的 Public Hostname：公開網域 → http://admin-web:8080；後台網域（一定要先加 Access）→ http://admin-web:8081；
+  # pintt-viewer 網域（例如 viewer.pintt.cc）→ http://admin-web:8082
   tunnel:
     <<: *hardened
     image: cloudflare/cloudflared:2026.10.7
@@ -312,6 +366,7 @@ networks:
 volumes:
   dbdata: {}
   images: {}
+  thumbs: {}
   image-cache: {}
   ops-sock: {}
   backups: {}
@@ -331,5 +386,6 @@ secrets:
   db_member_pw: { file: ./secrets/db_member_pw }
   member_key: { file: ./secrets/member_key }
   db_backup_pw: { file: ./secrets/db_backup_pw }
+  db_seo_pw: { file: ./secrets/db_seo_pw }
   backup_key: { file: ./secrets/backup_key }
   tunnel_token: { file: ./secrets/tunnel_token }

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import MaskUserDialog from "@/components/MaskUserDialog";
 import RuleTable from "@/components/RuleTable";
 import { fmtTime, get, listBackHref, post, STATE_LABEL } from "@/lib/api";
+import { useLatest } from "@/lib/latest";
 import { can, useMe } from "@/lib/me";
 
 const LATEST = "latest";
@@ -49,10 +50,13 @@ export default function Article() {
   const router = useRouter();
   const me = useMe();
   const id = Number(router.query.id);
-  const [a, setA] = useState<any>(null);
+  // 文章與快照都記下「這是哪一篇、哪個時間點的」，畫面只用和目前選擇相符的那一份
+  const [art, setArt] = useState<{ id: number; data: any } | null>(null);
   const [err, setErr] = useState("");
   const [at, setAt] = useState<string>(LATEST);
-  const [snap, setSnap] = useState<any>(null);
+  const [snapState, setSnapState] = useState<{ id: number; at: string; data?: any; error?: string } | null>(null);
+  const beginArticle = useLatest();
+  const beginSnap = useLatest();
   const [showGone, setShowGone] = useState(false);
   const [maskUser, setMaskUser] = useState<string | null | undefined>(undefined);
   const [back, setBack] = useState("/articles/");
@@ -61,15 +65,27 @@ export default function Article() {
 
   const load = useCallback(() => {
     if (!id) return;
-    get(`/articles/${id}`).then(setA).catch((e) => setErr(e.message));
-  }, [id]);
+    const fresh = beginArticle();
+    get(`/articles/${id}`).then((data) => { if (fresh()) setArt({ id, data }); }).catch((e) => { if (fresh()) setErr(e.message); });
+  }, [id, beginArticle]);
   useEffect(load, [load]);
+  // 換了一篇：回到最新版
+  useEffect(() => { setAt(LATEST); setErr(""); }, [id]);
 
+  // 切換時間點（或換文章）時先清掉舊的快照，回應要和目前選的文章與時間都對得上才用；
+  // 比較晚回來的舊要求直接丟掉，失敗時也不留著上一個時間點的內容
   const loadSnap = useCallback(() => {
-    if (!id || at === LATEST) { setSnap(null); return; }
-    get(`/articles/${id}/snapshot?at=${encodeURIComponent(at)}`).then(setSnap).catch((e) => setErr(e.message));
-  }, [id, at]);
+    const fresh = beginSnap();
+    if (!id || at === LATEST) { setSnapState(null); return; }
+    setSnapState((cur) => (cur && cur.id === id && cur.at === at && cur.data ? cur : { id, at }));
+    get(`/articles/${id}/snapshot?at=${encodeURIComponent(at)}`)
+      .then((data) => { if (fresh()) setSnapState({ id, at, data }); })
+      .catch((e) => { if (fresh()) setSnapState({ id, at, error: e.message }); });
+  }, [id, at, beginSnap]);
   useEffect(loadSnap, [loadSnap]);
+  const a = art && art.id === id ? art.data : null;
+  const snapNow = snapState && snapState.id === id && snapState.at === at ? snapState : null;
+  const snap = snapNow?.data ?? null;
 
   const reload = () => { load(); loadSnap(); };
   const act = async (f: () => Promise<unknown>) => {
@@ -181,7 +197,8 @@ export default function Article() {
       )}
 
       <h3>內文{at === LATEST ? "（最新版，含 IP）" : ""}</h3>
-      <pre className={"body" + (at === LATEST ? "" : " old")}>{body ?? (at === LATEST ? "（無內容）" : "載入中…")}</pre>
+      {at !== LATEST && snapNow?.error && <p className="error">這個時間點的快照讀取失敗：{snapNow.error}</p>}
+      <pre className={"body" + (at === LATEST ? "" : " old")}>{body ?? (at === LATEST ? "（無內容）" : snapNow?.error ? "（讀取失敗）" : "載入中…")}</pre>
 
       <h3>推文（{pushes.length}）</h3>
       {at === LATEST && (
@@ -246,6 +263,47 @@ export default function Article() {
           ))}
         </tbody>
       </table>
+
+      <h3>連結預覽卡片（{a.previews?.length ?? 0}）</h3>
+      {(a.previews?.length ?? 0) === 0 ? <p className="muted">沒有。</p> : (
+        <table>
+          <thead><tr><th>網址</th><th>狀態</th><th>網站／標題／說明</th><th>縮圖</th><th>抓取時間</th></tr></thead>
+          <tbody>
+            {a.previews.map((p: any) => (
+              <tr key={p.url + (p.via ?? "")}>
+                <td className="break">
+                  <a href={p.url} target="_blank" rel="noopener noreferrer nofollow">{p.url}</a>
+                  {p.via && <div className="muted small">經由縮網址 {p.via}</div>}
+                </td>
+                <td>{({ ok: "有卡片", none: "沒有卡片", failed: "抓不到", pending: "待抓" } as Record<string, string>)[p.status] ?? p.status}
+                  {p.last_error && <div className="muted small">{p.last_error}</div>}
+                  {p.attempts > 1 && <div className="muted small">試了 {p.attempts} 次</div>}</td>
+                <td>{p.site && <div className="muted small">{p.site}</div>}{p.title && <b>{p.title}</b>}{p.description && <div className="small">{p.description}</div>}</td>
+                <td>{p.has_image ? `${p.image_w}×${p.image_h}` : ""}</td>
+                <td>{p.fetched_at ? fmtTime(p.fetched_at) : ""}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      <h3>縮網址（{a.shortlinks?.length ?? 0}）</h3>
+      {(a.shortlinks?.length ?? 0) === 0 ? <p className="muted">沒有。</p> : (
+        <table>
+          <thead><tr><th>縮網址</th><th>狀態</th><th>實際網址</th><th>還原時間</th></tr></thead>
+          <tbody>
+            {a.shortlinks.map((s: any) => (
+              <tr key={s.url}>
+                <td className="break"><a href={s.url} target="_blank" rel="noopener noreferrer nofollow">{s.url}</a></td>
+                <td>{({ ok: "已還原", gone: "已失效", failed: "還原不了", pending: "待還原" } as Record<string, string>)[s.status] ?? s.status}
+                  {s.attempts > 1 && <div className="muted small">試了 {s.attempts} 次</div>}</td>
+                <td className="break">{s.final_url ? <a href={s.final_url} target="_blank" rel="noopener noreferrer nofollow">{s.final_url}</a> : <span className="muted small">{s.last_error ?? ""}</span>}</td>
+                <td>{s.resolved_at ? fmtTime(s.resolved_at) : ""}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
 
       {can(me, "reviewer") && (
         <>

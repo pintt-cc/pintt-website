@@ -25,6 +25,11 @@ pub trait BlobStore: Send + Sync {
     fn free_bytes(&self) -> Result<Option<u64>>;
 }
 
+/// 讀取失敗是不是「確定不存在」（本機沒有這個檔、物件儲存回 404）；逾時、連線失敗、5xx 都不算
+pub fn is_not_found(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|i| i.kind() == std::io::ErrorKind::NotFound))
+}
+
 pub fn key_for(sha: &[u8; 32], kind: Kind) -> String {
     let h = hex::encode(sha);
     format!("{}/{}/{h}.{}", &h[0..2], &h[2..4], kind.ext())
@@ -47,15 +52,19 @@ pub struct LocalStore {
     pub root: PathBuf,
 }
 
+/// 鍵是程式產生的，仍檢查一次：只允許一般路徑片段，不能跳出 root
+pub fn safe_join(root: &Path, key: &str) -> Result<PathBuf> {
+    let p = Path::new(key);
+    anyhow::ensure!(
+        !key.is_empty() && p.components().all(|c| matches!(c, Component::Normal(_))),
+        "不合法的儲存鍵"
+    );
+    Ok(root.join(p))
+}
+
 impl LocalStore {
     fn path(&self, key: &str) -> Result<PathBuf> {
-        // 鍵是程式產生的，仍檢查一次：只允許一般路徑片段，不能跳出 root
-        let p = Path::new(key);
-        anyhow::ensure!(
-            !key.is_empty() && p.components().all(|c| matches!(c, Component::Normal(_))),
-            "不合法的儲存鍵"
-        );
-        Ok(self.root.join(p))
+        safe_join(&self.root, key)
     }
 }
 

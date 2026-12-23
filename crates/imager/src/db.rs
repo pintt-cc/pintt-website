@@ -49,6 +49,7 @@ pub async fn enqueue(pool: &PgPool, since: DateTime<Utc>, skip: &[String]) -> Re
               ON h.enabled
              AND h.host = lower(substring(l.url FROM '^https?://([^/:?#@\\]+)(?::\d+)?(?:[/?#]|$)'))
            WHERE l.first_seen_at >= $1
+             AND a.backfill_at IS NULL
              AND NOT (lower(b.name) = ANY($2))
           ON CONFLICT (url, variant) DO NOTHING",
     )
@@ -71,7 +72,7 @@ pub async fn enqueue(pool: &PgPool, since: DateTime<Utc>, skip: &[String]) -> Re
             JOIN archive.article_links l ON l.article_id = a.id
             JOIN archive.image_sources s ON s.url = l.url AND s.variant = 'std'
             LEFT JOIN archive.images i ON i.sha256 = s.image_sha256
-           WHERE a.hot_at IS NOT NULL
+           WHERE a.hot_at IS NOT NULL AND a.backfill_at IS NULL
              AND (a.hot_at >= $1 OR l.first_seen_at >= $1)
              AND s.status IN ('stored', 'pending', 'failed')
              AND NOT (lower(b.name) = ANY($2))
@@ -111,7 +112,7 @@ impl Job {
 pub async fn claim(pool: &PgPool, limit: i64) -> Result<Vec<Job>> {
     let rows = sqlx::query(
         r"UPDATE archive.image_sources s
-             SET next_attempt_at = now() + interval '15 minutes', attempts = s.attempts + 1
+             SET next_attempt_at = now() + interval '15 minutes'
             FROM (SELECT url, variant FROM archive.image_sources
                    WHERE status = 'pending' AND next_attempt_at <= now()
                    ORDER BY variant DESC, next_attempt_at
@@ -183,6 +184,31 @@ pub async fn stored(pool: &PgPool, job: &Job, img: &NewImage<'_>) -> Result<()> 
 }
 
 /// 終結狀態（gone／not_image／video／too_large／unsupported／failed）
+/// 分享頁（ibb.co）裡讀到的真正圖片網址；網站用它直接顯示原圖
+pub async fn set_direct_url(pool: &PgPool, job: &Job, direct: &str) -> Result<()> {
+    sqlx::query("UPDATE archive.image_sources SET direct_url = $3 WHERE url = $1 AND variant = $2::archive.image_variant")
+        .bind(&job.url)
+        .bind(job.variant_str())
+        .bind(direct)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 只對真正開始處理的工作計次。前一張圖造成中斷時，同批後面的工作不會被算成失敗。
+pub async fn begin_attempt(pool: &PgPool, job: &mut Job) -> Result<bool> {
+    if i32::from(job.attempts) > BACKOFF_MIN.len() as i32 {
+        finish(pool, job, "failed", Some("處理多次中斷，已達重試上限")).await?;
+        return Ok(false);
+    }
+    let n: Option<i16> = sqlx::query_scalar(
+        "UPDATE archive.image_sources SET attempts = attempts + 1, next_attempt_at = now() + interval '15 minutes'
+         WHERE url = $1 AND variant = $2::archive.image_variant AND status = 'pending' AND attempts = $3 RETURNING attempts")
+        .bind(&job.url).bind(job.variant_str()).bind(job.attempts).fetch_optional(pool).await?;
+    if let Some(n) = n { job.attempts = n; }
+    Ok(n.is_some())
+}
+
 pub async fn finish(pool: &PgPool, job: &Job, status: &str, note: Option<&str>) -> Result<()> {
     sqlx::query(
         r"UPDATE archive.image_sources
@@ -230,17 +256,21 @@ pub struct OldImage {
 
 /// 舊規格、當時保留原檔（沒轉 WebP）、且沒有被爆文高畫質版引用的一般版圖。
 /// 已經轉過 WebP 的不再重壓（避免二次失真）。
-pub async fn old_images(pool: &PgPool, current: &str, limit: i64) -> Result<Vec<OldImage>> {
+/// 只拿目前讀得到的儲存（stores）裡的：只剩冷儲存、或在還沒設定好的物件儲存裡的圖現在處理不了，
+/// 拿出來只會整批空轉、擋住後面的工作。
+pub async fn old_images(pool: &PgPool, current: &str, stores: &[String], limit: i64) -> Result<Vec<OldImage>> {
     let rows = sqlx::query(
         r"SELECT i.sha256, i.mime, i.storage, i.storage_key
             FROM archive.images i
            WHERE i.profile LIKE 'std%' AND i.profile <> $1 AND i.profile NOT LIKE '%missing' AND NOT i.compressed
+             AND i.storage = ANY($3)
              AND NOT EXISTS (SELECT 1 FROM archive.image_sources s
                               WHERE s.image_sha256 = i.sha256 AND s.variant = 'hq')
            LIMIT $2",
     )
     .bind(current)
     .bind(limit)
+    .bind(stores)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -378,6 +408,8 @@ pub async fn merge_images(pool: &PgPool, m: &Merge<'_>, from_bytes: i32) -> Resu
         .execute(&mut *tx)
         .await?
         .rows_affected() as i64;
+    // 梗圖頁的分組與使用紀錄跟著搬
+    sqlx::query("SELECT archive.move_meme($1, $2)").bind(m.from).bind(m.into).execute(&mut *tx).await?;
     let deleted = sqlx::query("DELETE FROM archive.images WHERE sha256 = $1")
         .bind(m.from)
         .execute(&mut *tx)
@@ -424,7 +456,13 @@ pub async fn r2_secrets(pool: &PgPool) -> Result<std::collections::HashMap<Strin
 }
 
 pub async fn images_in_storage(pool: &PgPool, storage: &str, limit: i64) -> Result<Vec<(Vec<u8>, String)>> {
-    Ok(sqlx::query("SELECT sha256, storage_key FROM archive.images WHERE storage = $1 AND profile NOT LIKE '%missing' ORDER BY created_at LIMIT $2")
+    // 來源暫時讀不到、還沒到重試時間的先不拿（不然同一批一直排在最前面，後面的永遠輪不到）
+    Ok(sqlx::query(
+        r"SELECT i.sha256, i.storage_key FROM archive.images i
+           WHERE i.storage = $1 AND i.profile NOT LIKE '%missing'
+             AND NOT EXISTS (SELECT 1 FROM ops.image_move_fails f WHERE f.sha256 = i.sha256 AND f.next_try > now())
+           ORDER BY i.created_at LIMIT $2",
+    )
         .bind(storage)
         .bind(limit)
         .fetch_all(pool)
@@ -434,7 +472,7 @@ pub async fn images_in_storage(pool: &PgPool, storage: &str, limit: i64) -> Resu
         .collect())
 }
 
-/// 可以只留冷備份的圖：已打包上傳到異地（沒有被標成刪除）、建立超過 days 天、目前在 stores 其中之一
+/// 可以只留冷儲存的圖：已打包上傳到冷儲存（沒有被標成刪除）、建立超過 days 天、目前在 stores 其中之一
 pub async fn evictable(pool: &PgPool, days: i64, stores: &[String], limit: i64) -> Result<Vec<(Vec<u8>, String, String)>> {
     Ok(sqlx::query(
         r"SELECT i.sha256, i.storage, i.storage_key FROM archive.images i
@@ -472,6 +510,80 @@ pub async fn set_storage(pool: &PgPool, sha: &[u8], storage: &str) -> Result<boo
         .await?
         .rows_affected()
         == 1)
+}
+
+/// 搬移時來源讀不到的三種情況
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MoveMiss {
+    /// 逾時、連線失敗等暫時錯誤
+    Transient,
+    /// 確定沒有這個檔，而且有證據顯示來源儲存本身正常
+    NotFound,
+    /// 找不到檔，但來源儲存本身可能有問題（例如沒掛上）：不算數
+    Unverified,
+}
+
+/// 搬移時來源讀不到：記下來，wait_minutes 分鐘後才再試。回傳（退避用的累計失敗次數, 連續確定不存在的次數）。
+/// 兩個計數分開：fails 是任何「算數」的失敗都加（決定等多久）；not_found 只在 NotFound 時加一，
+/// 中間只要有一次逾時或來源儲存異常就歸零——要連續看到才能當成真的不見了。
+pub async fn move_failed(pool: &PgPool, sha: &[u8], error: &str, wait_minutes: i64, miss: MoveMiss) -> Result<(i32, i32)> {
+    let msg: String = error.chars().take(300).collect();
+    let (count, nf): (i32, i32) = match miss {
+        MoveMiss::Transient => (1, 0),
+        MoveMiss::NotFound => (1, 1),
+        MoveMiss::Unverified => (0, 0),
+    };
+    let r = sqlx::query(
+        r"INSERT INTO ops.image_move_fails AS f (sha256, fails, not_found, last_error, next_try)
+          VALUES ($1, $4, $5, $2, now() + make_interval(mins => $3::int))
+          ON CONFLICT (sha256) DO UPDATE SET fails = f.fails + $4, not_found = CASE WHEN $5 = 1 THEN f.not_found + 1 ELSE 0 END,
+                                             last_error = EXCLUDED.last_error, failed_at = now(), next_try = EXCLUDED.next_try
+          RETURNING fails, not_found",
+    )
+    .bind(sha)
+    .bind(&msg)
+    .bind(wait_minutes as i32)
+    .bind(count)
+    .bind(nf)
+    .fetch_one(pool)
+    .await?;
+    Ok((r.get(0), r.get(1)))
+}
+
+/// 目前累計失敗幾次（沒有紀錄 = 0）
+pub async fn move_fails(pool: &PgPool, sha: &[u8]) -> Result<i32> {
+    Ok(sqlx::query_scalar("SELECT fails FROM ops.image_move_fails WHERE sha256 = $1").bind(sha).fetch_optional(pool).await?.unwrap_or(0))
+}
+
+/// 搬好了、或確定遺失了：銷掉失敗紀錄
+pub async fn move_settled(pool: &PgPool, sha: &[u8]) -> Result<()> {
+    sqlx::query("DELETE FROM ops.image_move_fails WHERE sha256 = $1").bind(sha).execute(pool).await?;
+    Ok(())
+}
+
+/// 還在 storage、來源暫時讀不到而在等重試的張數
+pub async fn move_waiting(pool: &PgPool, storage: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        r"SELECT count(*) FROM archive.images i JOIN ops.image_move_fails f ON f.sha256 = i.sha256
+           WHERE i.storage = $1 AND i.profile NOT LIKE '%missing'",
+    )
+    .bind(storage)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// 確認來源儲存正常用：storage 裡最新的幾張圖（排除這一批）
+pub async fn probe_keys(pool: &PgPool, storage: &str, except: &[Vec<u8>], limit: i64) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        r"SELECT storage_key FROM archive.images
+           WHERE storage = $1 AND profile NOT LIKE '%missing' AND NOT (sha256 = ANY($2))
+           ORDER BY created_at DESC LIMIT $3",
+    )
+    .bind(storage)
+    .bind(except)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// 檔案不見了：在規格名稱後加上 _missing（保留一般版／高畫質版的區別），之後不再處理
@@ -595,4 +707,23 @@ pub async fn release_hosts(pool: &PgPool, hosts: &[String]) -> Result<u64> {
     .execute(pool)
     .await?
     .rows_affected())
+}
+
+#[tokio::test]
+async fn interrupted_attempts_stop_before_another_download() -> Result<()> {
+    let Ok(url) = std::env::var("PINTT_TEST_DB") else { return Ok(()) };
+    assert!(url.contains("@127.0.0.1:") || url.contains("@localhost:"));
+    let pool = PgPoolOptions::new().max_connections(1).connect(&url).await?;
+    sqlx::query("SELECT 1 FROM meta.test_database").execute(&pool).await?;
+    let mut j = Job { host: "example.org".into(), url: "https://example.org/interrupted.gif".into(), variant: Variant::Std, attempts: 0 };
+    sqlx::query("INSERT INTO archive.image_sources (url,host) VALUES ($1,$2) ON CONFLICT (url,variant) DO UPDATE SET attempts=0,status='pending'")
+        .bind(&j.url).bind(&j.host).execute(&pool).await?;
+    for _ in 0..=BACKOFF_MIN.len() {
+        assert!(begin_attempt(&pool, &mut j).await?);
+    }
+    assert!(!begin_attempt(&pool, &mut j).await?);
+    let status: String = sqlx::query_scalar("DELETE FROM archive.image_sources WHERE url=$1 RETURNING status::text")
+        .bind(&j.url).fetch_one(&pool).await?;
+    assert_eq!(status,"failed");
+    Ok(())
 }

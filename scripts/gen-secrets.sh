@@ -22,5 +22,7 @@ gen member_key 32
 # 資料庫備份：備份服務的資料庫密碼、備份檔加密金鑰（請另外抄一份離線保存，主機壞掉時才能還原）
 gen db_backup_pw 32
 gen backup_key 32
+# SEO 服務（IndexNow、主題標註）的資料庫密碼
+gen db_seo_pw 32
 # 目錄是 700，其他主機使用者進不來；檔案需讓容器內的非 root 使用者讀得到
 chmod 644 secrets/*

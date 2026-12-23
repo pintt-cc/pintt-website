@@ -1,11 +1,15 @@
 // 圖片放大檢視：點圖片在本頁放大，不離開 PinTT。
 // - 放大鏡按鈕／滾輪放大縮小；滑鼠點一下放大、再點一下還原；手機點兩下切換；放大後可拖曳移動
 // - 多張圖可左右切換（鍵盤 ← →），Esc 關閉
+// - 有梗圖頁的圖先顯示梗圖視窗（圖＋出處），再點圖才是放大檢視
 // - 「原圖」連到圖床頁面（新分頁）
 // 用法：openLightbox([{ src, href }], index)；<LightboxHost /> 放在 Layout 裡（全站一個）。
+import { imgReferrer } from "@/lib/format";
+import type { Meme } from "@/lib/types";
+import MemeDialog from "./MemeView";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-export type LbImage = { src: string; href: string };
+export type LbImage = { src: string; href: string; noReferrer?: boolean; /** 梗圖頁編號 */ meme?: number; data?: Meme };
 type Req = { images: LbImage[]; index: number };
 
 let listener: ((r: Req) => void) | null = null;
@@ -20,6 +24,8 @@ export default function LightboxHost() {
   const [req, setReq] = useState<Req | null>(null);
   const [i, setI] = useState(0);
   const [z, setZ] = useState(1);
+  // 在梗圖視窗裡點了圖：改看放大檢視
+  const [zoom, setZoom] = useState<LbImage | null>(null);
   const [pos, setPos] = useState({ x: 0, y: 0 });
   const drag = useRef<{ x: number; y: number; px: number; py: number; moved: boolean } | null>(null);
   const lastTap = useRef(0);
@@ -29,7 +35,7 @@ export default function LightboxHost() {
   const opener = useRef<Element | null>(null);
 
   useEffect(() => {
-    listener = (r) => { opener.current = document.activeElement; setReq(r); setI(r.index); };
+    listener = (r) => { opener.current = document.activeElement; setReq(r); setI(r.index); setZoom(null); };
     return () => { listener = null; };
   }, []);
   const reset = () => { setZ(1); setPos({ x: 0, y: 0 }); };
@@ -38,7 +44,7 @@ export default function LightboxHost() {
     (opener.current as HTMLElement | null)?.focus?.();
   }, []);
   const n = req?.images.length ?? 0;
-  const go = useCallback((d: number) => { if (n > 1) { setI((v) => (v + d + n) % n); reset(); } }, [n]);
+  const go = useCallback((d: number) => { if (n > 1) { setI((v) => (v + d + n) % n); setZoom(null); reset(); } }, [n]);
   const zoomTo = (nz: number, cx = 0, cy = 0) => {
     const next = clamp(nz, MIN, MAX);
     // 以 (cx, cy)（相對畫面中心）為中心縮放
@@ -48,10 +54,23 @@ export default function LightboxHost() {
 
   useEffect(() => {
     if (!req) return;
-    closeBtn.current?.focus();
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
+    // 開啟前焦點所在的元素（縮圖按鈕）：關閉時還回去
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtn.current?.focus();
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Tab") {
+        // 焦點留在檢視器裡：最後一個再按 Tab 回到第一個（Shift+Tab 反過來），不跑到背景的頁面
+        const box = closeBtn.current?.closest(".lb");
+        const items = box ? Array.from(box.querySelectorAll<HTMLElement>("button:not(:disabled), a[href]")) : [];
+        if (items.length === 0) return;
+        const at = items.indexOf(document.activeElement as HTMLElement);
+        const next = e.shiftKey ? (at <= 0 ? items.length - 1 : at - 1) : (at < 0 || at === items.length - 1 ? 0 : at + 1);
+        e.preventDefault();
+        items[next].focus();
+        return;
+      }
       if (e.key === "Escape") close();
       else if (e.key === "ArrowLeft") go(-1);
       else if (e.key === "ArrowRight") go(1);
@@ -59,11 +78,21 @@ export default function LightboxHost() {
       else if (e.key === "-") { setZ((v) => { const nv = clamp(v / 1.5, MIN, MAX); if (nv === 1) setPos({ x: 0, y: 0 }); return nv; }); }
     };
     window.addEventListener("keydown", onKey);
-    return () => { window.removeEventListener("keydown", onKey); document.body.style.overflow = prev; };
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prev;
+      if (opener && document.contains(opener)) opener.focus();
+    };
   }, [req, close, go]);
 
   if (!req) return null;
-  const img = req.images[i];
+  const cur = req.images[i];
+  if (cur.meme && !zoom) {
+    return <MemeDialog key={`${i}:${cur.meme}`} page={cur.meme} data={cur.data} src={cur.src} href={cur.href} noReferrer={cur.noReferrer} onClose={close}
+                       count={n > 1 ? `${i + 1} / ${n}` : undefined} onPrev={n > 1 ? () => go(-1) : undefined} onNext={n > 1 ? () => go(1) : undefined}
+                       onZoom={(src, href) => setZoom({ src, href, noReferrer: cur.noReferrer })} />;
+  }
+  const img = zoom ?? cur;
   const center = (e: { clientX: number; clientY: number }) => ({ cx: e.clientX - window.innerWidth / 2, cy: e.clientY - window.innerHeight / 2 });
 
   return (
@@ -86,7 +115,7 @@ export default function LightboxHost() {
         </button>
       </div>
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img key={img.src} src={img.src} alt="" referrerPolicy="no-referrer" draggable={false}
+      <img key={img.src} src={img.src} alt="" referrerPolicy={img.noReferrer ? "no-referrer" : imgReferrer(img.src)} draggable={false}
            className={z > 1 ? "zoomed" : ""}
            style={{ transform: `translate(${pos.x}px, ${pos.y}px) scale(${z})` }}
            onPointerDown={(e) => {

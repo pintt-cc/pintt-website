@@ -3,7 +3,7 @@ import QRCode from "qrcode";
 import { useCallback, useState } from "react";
 import Simple from "@/components/Simple";
 import Turnstile from "@/components/Turnstile";
-import { m } from "@/lib/member";
+import { m, MemberError } from "@/lib/member";
 
 type Step = "password" | "totp" | "enroll" | "codes" | "resend";
 
@@ -17,15 +17,32 @@ export default function Login() {
   const [codes, setCodes] = useState<string[]>([]);
   const [email, setEmail] = useState("");
   const [token, setToken] = useState("");
+  const [resetCount, setResetCount] = useState(0);
   const [siteKey, setSiteKey] = useState("");
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
   const onToken = useCallback((t: string) => setToken(t), []);
 
+  const backToPassword = () => {
+    setStep("password");
+    setPassword("");
+    setCode("");
+    setUseRecovery(false);
+    setEnroll(null);
+    setErr("");
+  };
+
   const run = async (f: () => Promise<void>) => {
     setErr(""); setMsg(""); setBusy(true);
-    try { await f(); } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
+    try {
+      await f();
+    } catch (e) {
+      if (e instanceof MemberError && e.data?.error === "login_step_expired") backToPassword();
+      setErr(e instanceof Error ? e.message : "登入暫時失敗，請稍後再試。");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const login = (e: React.FormEvent) => {
@@ -57,13 +74,19 @@ export default function Login() {
     });
   };
   const openResend = () => {
+    setToken("");
     setStep("resend");
     m<{ turnstile_site_key: string }>("GET", "/config").then((c) => setSiteKey(c.turnstile_site_key)).catch(() => {});
   };
   const resend = (e: React.FormEvent) => {
     e.preventDefault();
     run(async () => {
-      await m("POST", "/verify/resend", { username, email, turnstile: token || null });
+      try {
+        await m("POST", "/verify/resend", { username, email, turnstile: token || null });
+      } finally {
+        setToken("");
+        setResetCount((n) => n + 1);
+      }
       setMsg("如果帳號與 Email 相符、且還沒驗證，我們已重新寄出驗證信。");
     });
   };
@@ -77,7 +100,7 @@ export default function Login() {
           <label>密碼<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required /></label>
           {err && <p className="error">{err}</p>}
           <button className="btn primary" disabled={busy}>下一步</button>
-          <p className="muted small">還沒有帳號？<Link href="/join">註冊</Link> · <button type="button" className="linkish" onClick={openResend}>沒收到驗證信</button></p>
+          <p className="muted small">還沒有帳號？<Link href="/join" className="linkish">註冊</Link> · <button type="button" className="linkish" onClick={openResend}>沒收到驗證信</button></p>
         </form>
       )}
       {step === "totp" && (
@@ -89,6 +112,7 @@ export default function Login() {
           {err && <p className="error">{err}</p>}
           <button className="btn primary" disabled={busy}>登入</button>
           <p className="muted small"><button type="button" className="linkish" onClick={() => { setUseRecovery(!useRecovery); setCode(""); }}>{useRecovery ? "改用驗證碼" : "手機不在身邊？改用復原碼"}</button></p>
+          <button type="button" className="linkish" disabled={busy} onClick={backToPassword}>回登入</button>
         </form>
       )}
       {step === "enroll" && enroll && (
@@ -100,6 +124,7 @@ export default function Login() {
           <label>輸入 App 顯示的 6 位數字<input value={code} onChange={(e) => setCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" required /></label>
           {err && <p className="error">{err}</p>}
           <button className="btn primary" disabled={busy}>完成設定</button>
+          <button type="button" className="linkish" disabled={busy} onClick={backToPassword}>回登入</button>
         </form>
       )}
       {step === "codes" && (
@@ -116,7 +141,7 @@ export default function Login() {
           <p className="muted">我們沒有保存你的 Email，所以請輸入註冊時的帳號與 Email。</p>
           <label>帳號<input value={username} onChange={(e) => setUsername(e.target.value)} required /></label>
           <label>Email<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required /></label>
-          <Turnstile siteKey={siteKey} onToken={onToken} />
+          <Turnstile siteKey={siteKey} onToken={onToken} resetCount={resetCount} />
           {msg && <p className="ok-text">{msg}</p>}
           {err && <p className="error">{err}</p>}
           <button className="btn primary" disabled={busy || (!!siteKey && !token)}>重新寄送</button>

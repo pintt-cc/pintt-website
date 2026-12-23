@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fmtTime, get, post } from "@/lib/api";
 
 type Addr = { name?: string | null; address?: string | null } | null;
@@ -10,7 +10,8 @@ export default function Mail() {
   const [page, setPage] = useState(1);
   const [sel, setSel] = useState<number | null>(null);
   const [msg, setMsg] = useState<any>(null);
-  const [reply, setReply] = useState("");
+  // 回覆草稿：每封信各自一份（寄 A 的途中切到 B 打字，A 寄完不能把 B 的草稿清掉）
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
   const [err, setErr] = useState("");
   const [ok, setOk] = useState("");
   const [busy, setBusy] = useState(false);
@@ -23,26 +24,68 @@ export default function Mail() {
     const t = setInterval(loadList, 60000);
     return () => clearInterval(t);
   }, [loadList]);
+  // 最後一次點開的信：快速連點兩封時，先點的那封如果比較晚回來，不能蓋掉畫面
+  // （否則畫面顯示 A 信，回覆卻寄給後點的 B）
+  const want = useRef<number | null>(null);
   const open = useCallback((id: number) => {
-    setSel(id); setMsg(null); setReply(""); setErr(""); setOk("");
-    get(`/mail/${id}`).then((m) => { setMsg(m); loadList(); }).catch((e) => setErr(e.message));
+    want.current = id;
+    setSel(id); setMsg(null); setErr(""); setOk("");
+    get(`/mail/${id}`)
+      .then((m) => { if (want.current === id && m?.id === id) { setMsg(m); loadList(); } })
+      .catch((e) => { if (want.current === id) setErr(e.message); });
   }, [loadList]);
+  // 畫面上實際顯示的那封信：回覆、標未讀都以它為準
+  const shown: number | null = msg && msg.id === sel ? msg.id : null;
+  const reply = shown ? drafts[shown] ?? "" : "";
+  const setReply = (f: string | ((r: string) => string)) => {
+    if (!shown) return;
+    setDrafts((d) => ({ ...d, [shown]: typeof f === "function" ? f(d[shown] ?? "") : f }));
+  };
+
+  const retry = async (replyId: number) => {
+    if (!shown || busy) return;
+    const id = shown;
+    setBusy(true);
+    try {
+      await post(`/mail/${id}/replies/${replyId}/retry`, {});
+      if (want.current === id) open(id);
+    } catch (error) {
+      if (want.current === id) setErr(error instanceof Error ? error.message : "無法重新排入寄送");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const send = async () => {
-    if (!sel || !reply.trim()) return;
-    if (!window.confirm("寄出這封回覆？")) return;
+    if (!shown || !reply.trim()) return;
+    if (!window.confirm(`寄出這封回覆？\n收件人：${who((msg.message.reply_to ?? [])[0] ?? (msg.message.from ?? [])[0] ?? null)}`)) return;
+    // 寄出需要一點時間，這期間可能已經切到別封信：完成後只動「寄出的那封」的草稿與畫面
+    const id = shown;
+    const text = reply;
+    // 提示帶上信件主旨：寄出期間可能已經切到別封信，要看得出是哪一封的結果
+    const subject = String(msg.message.subject || "（無主旨）").slice(0, 40);
     setBusy(true); setErr(""); setOk("");
     try {
-      await post(`/mail/${sel}/reply`, { text: reply });
-      setReply("");
-      setOk("已排入寄送，約 15 秒內寄出");
-      open(sel);
-    } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
+      await post(`/mail/${id}/reply`, { text });
+      // 寄出期間同一封信又多打了字的話，草稿留著
+      setDrafts((d) => (d[id] === text ? Object.fromEntries(Object.entries(d).filter(([k]) => Number(k) !== id)) : d));
+      setOk(`「${subject}」的回覆已排入寄送，約 15 秒內寄出`);
+      loadList();
+      // 還停在這封信才重新載入（顯示剛排入的回覆）；不清掉成功訊息
+      if (want.current === id) {
+        get(`/mail/${id}`).then((m) => { if (want.current === id && m?.id === id) setMsg(m); }).catch(() => {});
+      }
+    } catch (e: any) { setErr(`「${subject}」的回覆沒有寄出：${e.message}`); } finally { setBusy(false); }
   };
   const markUnread = async () => {
-    if (!sel) return;
-    await post(`/mail/${sel}/seen`, { seen: false }).catch(() => {});
-    setSel(null); setMsg(null); loadList();
+    if (!shown) return;
+    const id = shown;
+    await post(`/mail/${id}/seen`, { seen: false }).catch(() => {});
+    loadList();
+    // 等待期間已經切到別封信：不要把新開的那封關掉
+    if (want.current !== id) return;
+    want.current = null;
+    setSel(null); setMsg(null);
   };
   const quoteText = () => {
     if (!msg) return;
@@ -76,8 +119,8 @@ export default function Mail() {
         </div>
         <div className="mail-view">
           {!sel && <p className="muted">選一封信來看。</p>}
-          {sel && !msg && <p className="muted">載入中…</p>}
-          {msg && (
+          {sel && !shown && <p className="muted">載入中…</p>}
+          {shown && (
             <>
               <h3 style={{ marginTop: 0 }}>{msg.message.subject || "（無主旨）"}</h3>
               <dl className="mail-head">
@@ -97,6 +140,7 @@ export default function Mail() {
                   <div className="small muted">
                     {r.by ?? "?"} · {fmtTime(r.created_at)} · 給 {r.to} ·{" "}
                     {r.sent_at ? <span className="ok">已寄出 {fmtTime(r.sent_at)}</span> : r.gave_up ? <span className="error">寄送失敗</span> : "等待寄出"}
+                    {r.gave_up && !r.sent_at && <button type="button" className="secondary small" disabled={busy} onClick={() => retry(r.id)}>重新寄送</button>}
                     {r.last_error && <span className="error"> · {r.last_error}</span>}
                   </div>
                   <pre className="body mail-text">{r.text}</pre>
@@ -106,7 +150,7 @@ export default function Mail() {
               <h4>回覆</h4>
               <textarea className="mail-compose" value={reply} onChange={(e) => setReply(e.target.value)} rows={10} placeholder="回覆內容（純文字）" />
               <div className="row">
-                <button onClick={send} disabled={busy || !reply.trim()}>寄出回覆</button>
+                <button onClick={send} disabled={busy || !shown || !reply.trim()}>寄出回覆</button>
                 <button className="secondary" onClick={quoteText}>引用原信</button>
               </div>
             </>

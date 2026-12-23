@@ -23,7 +23,13 @@ export default function Logo({ cell = 4, icon = false, label = "PinTT" }: { cell
   const rows = icon ? ICON : WORD;
   const cols = rows[0].length;
   const off = Math.max(1, Math.round(cell / 3));
-  const style = { "--c": `${cell}px`, "--cols": cols, width: cols * cell + off, height: 7 * cell + off, "--off": `${off}px` } as CSSProperties;
+  const style = {
+    "--c": `${cell}px`,
+    "--cols": cols,
+    "--off": `${off}px`,
+    width: "calc(var(--cols) * var(--c) + var(--off))",
+    height: "calc(7 * var(--c) + var(--off))",
+  } as CSSProperties;
   const cells = rows.join("").split("");
   return (
     <span className="logo" role="img" aria-label={label} style={style}>

@@ -131,7 +131,8 @@ pub async fn get(State(state): State<AppState>, me: Admin, Path(id): Path<i64>) 
     me.require(Role::Observer)?;
     let Some(a) = sqlx::query(
         r"SELECT a.*, a.state::text AS state_text, a.state_before_takedown::text AS before_text, b.name AS board,
-                 su.username AS stopped_by
+                 su.username AS stopped_by,
+                 a.latest_body AS body_any
             FROM archive.articles a JOIN archive.boards b ON b.id = a.board_id
             LEFT JOIN admin.users su ON su.id = a.watch_stopped_by
            WHERE a.id = $1",
@@ -144,7 +145,7 @@ pub async fn get(State(state): State<AppState>, me: Admin, Path(id): Path<i64>) 
     };
 
     let ips = open_ips(&state, a.get("ip_enc"));
-    let body: Option<String> = a.get("latest_body");
+    let body: Option<String> = a.get("body_any");
     let body_with_ips = body.as_deref().map(|b| {
         IP_PLACEHOLDER
             .replace_all(b, |c: &regex::Captures| {
@@ -212,6 +213,49 @@ pub async fn get(State(state): State<AppState>, me: Admin, Path(id): Path<i64>) 
     }))
     .collect::<Vec<_>>();
 
+    // 連結預覽卡片（直接的連結，與縮網址還原後的連結）
+    let previews = sqlx::query(
+        r"SELECT x.via, p.url, p.status, p.title, p.site_name, p.description, p.image IS NOT NULL AS has_image,
+                 p.image_w, p.image_h, p.attempts, p.last_error, p.fetched_at
+            FROM (SELECT l.url, NULL::text AS via FROM archive.article_links l WHERE l.article_id = $1
+                  UNION
+                  SELECT s.final_url, s.url FROM archive.article_links l
+                    JOIN archive.short_links s ON s.url = l.url AND s.status = 'ok'
+                   WHERE l.article_id = $1) x
+            JOIN archive.link_previews p ON p.url = x.url
+           ORDER BY p.url",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .map(|r| json!({
+        "via": r.get::<Option<String>, _>("via"), "url": r.get::<String, _>("url"), "status": r.get::<String, _>("status"),
+        "title": r.get::<Option<String>, _>("title"), "site": r.get::<Option<String>, _>("site_name"),
+        "description": r.get::<Option<String>, _>("description"), "has_image": r.get::<bool, _>("has_image"),
+        "image_w": r.get::<Option<i32>, _>("image_w"), "image_h": r.get::<Option<i32>, _>("image_h"),
+        "attempts": r.get::<i16, _>("attempts"), "last_error": r.get::<Option<String>, _>("last_error"),
+        "fetched_at": r.get::<Option<DateTime<Utc>>, _>("fetched_at"),
+    }))
+    .collect::<Vec<_>>();
+
+    // 縮網址還原結果
+    let shortlinks = sqlx::query(
+        r"SELECT s.url, s.status, s.final_url, s.attempts, s.last_error, s.resolved_at
+            FROM archive.article_links l JOIN archive.short_links s ON s.url = l.url
+           WHERE l.article_id = $1 ORDER BY s.url",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .map(|r| json!({
+        "url": r.get::<String, _>("url"), "status": r.get::<String, _>("status"),
+        "final_url": r.get::<Option<String>, _>("final_url"), "attempts": r.get::<i16, _>("attempts"),
+        "last_error": r.get::<Option<String>, _>("last_error"), "resolved_at": r.get::<Option<DateTime<Utc>>, _>("resolved_at"),
+    }))
+    .collect::<Vec<_>>();
+
     // 檢視私有資料（含 IP）也要留紀錄
     audit::log(&state.pool, &me.actor(), "article_viewed", Some("article"), Some(id.to_string()), json!({})).await?;
 
@@ -248,6 +292,8 @@ pub async fn get(State(state): State<AppState>, me: Admin, Path(id): Path<i64>) 
         "body": body_with_ips,
         "versions": versions,
         "snapshots": snapshots,
+        "previews": previews,
+        "shortlinks": shortlinks,
         "pushes": pushes,
         "mask_rules": mask_rules,
         "images": images,
@@ -283,7 +329,10 @@ fn push_json(state: &AppState, r: &sqlx::postgres::PgRow, last_fetched: Option<D
 /// 還原第 `seq` 版內文：從最新版往回套用反向差異（遇到完整快照就直接用）。
 /// 回傳內文與「這一版最後一次被看到」的時間（最新版為 None）。
 async fn body_at(state: &AppState, id: i64, seq: i32) -> ApiResult<(String, Option<DateTime<Utc>>)> {
-    let row = sqlx::query("SELECT latest_body, latest_seq FROM archive.articles WHERE id = $1")
+    let row = sqlx::query(
+        "SELECT a.latest_body, a.latest_seq
+           FROM archive.articles a WHERE a.id = $1",
+    )
         .bind(id)
         .fetch_optional(&state.pool)
         .await?
@@ -464,13 +513,12 @@ pub async fn set_public_hidden(
     me.require(Role::Reviewer)?;
     note_ok(&req.note)?;
     let mut tx = state.pool.begin().await?;
-    let n = sqlx::query("UPDATE archive.articles SET public_hidden = $2 WHERE id = $1 AND state <> 'purged'")
+    let changed: bool = sqlx::query_scalar("SELECT requests.set_manual_hidden($1, $2)")
         .bind(id)
         .bind(req.hidden)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if n == 0 {
+        .fetch_one(&mut *tx)
+        .await?;
+    if !changed {
         return Err(ApiError::NotFound);
     }
     audit::log(&mut *tx, &me.actor(), "article_public_hidden", Some("article"), Some(id.to_string()),
@@ -729,6 +777,7 @@ pub async fn create_rule(State(state): State<AppState>, me: Admin, Json(req): Js
         return Err(ApiError::BadRequest("PTT ID 格式錯誤"));
     }
     let mut tx = state.pool.begin().await?;
+    sqlx::query("SELECT requests.lock_effects()").execute(&mut *tx).await?;
     if let Some(a) = req.article_id {
         let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM archive.articles WHERE id = $1)")
             .bind(a)
@@ -751,7 +800,7 @@ pub async fn create_rule(State(state): State<AppState>, me: Admin, Json(req): Js
     let Some(rule_id) = rule_id else { return Err(ApiError::Conflict("已經有相同範圍的規則")) };
     let masked = sqlx::query(
         r"UPDATE archive.pushes SET masked_at = now(), mask_note = $3, masked_by = $4, mask_rule_id = $5
-           WHERE user_id = $1 AND ($2::bigint IS NULL OR article_id = $2) AND masked_at IS NULL",
+           WHERE lower(user_id) = lower($1) AND ($2::bigint IS NULL OR article_id = $2) AND masked_at IS NULL",
     )
     .bind(user_id)
     .bind(req.article_id)
@@ -771,6 +820,7 @@ pub async fn create_rule(State(state): State<AppState>, me: Admin, Json(req): Js
 pub async fn delete_rule(State(state): State<AppState>, me: Admin, Path(rule): Path<i64>) -> ApiResult<Json<Value>> {
     me.require(Role::Reviewer)?;
     let mut tx = state.pool.begin().await?;
+    sqlx::query("SELECT requests.lock_effects()").execute(&mut *tx).await?;
     let row = sqlx::query("SELECT user_id, article_id FROM archive.mask_rules WHERE id = $1")
         .bind(rule)
         .fetch_optional(&mut *tx)
@@ -778,6 +828,9 @@ pub async fn delete_rule(State(state): State<AppState>, me: Admin, Path(rule): P
         .ok_or(ApiError::NotFound)?;
     let user_id: String = row.get("user_id");
     let article_id: Option<i64> = row.get("article_id");
+    let active_case: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM requests.cases WHERE applied_rule_id=$1 AND applied_at IS NOT NULL)")
+        .bind(rule).fetch_one(&mut *tx).await?;
+    if active_case { return Err(ApiError::Conflict("仍有生效中的申請依賴這條規則，請先處理申請。")); }
     let unmasked = sqlx::query(
         "UPDATE archive.pushes SET masked_at = NULL, mask_note = NULL, masked_by = NULL, mask_rule_id = NULL WHERE mask_rule_id = $1",
     )
@@ -794,7 +847,7 @@ pub async fn delete_rule(State(state): State<AppState>, me: Admin, Path(rule): P
         r"UPDATE archive.pushes p
              SET masked_at = now(), mask_note = r.note, masked_by = r.created_by, mask_rule_id = r.id
             FROM archive.mask_rules r
-           WHERE p.masked_at IS NULL AND p.user_id = $1 AND r.user_id = $1
+           WHERE p.masked_at IS NULL AND lower(p.user_id) = lower($1) AND lower(r.user_id) = lower($1)
              AND (r.article_id IS NULL OR r.article_id = p.article_id)",
     )
     .bind(&user_id)

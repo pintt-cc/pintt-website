@@ -41,7 +41,7 @@ pub struct Config {
     pub cookie_secure: bool,
     pub trust_proxy: bool,
     pub allowed_origins: Vec<String>,
-    /// 本機圖片目錄與冷備份取回的快取（都唯讀掛載）
+    /// 本機圖片目錄與冷儲存取回的快取（都唯讀掛載）
     pub image_dir: std::path::PathBuf,
     pub cache_dir: std::path::PathBuf,
 }
@@ -181,11 +181,18 @@ async fn main() -> Result<()> {
         .route("/bookmarks", get(bookmarks::list))
         .route("/bookmarks/ids", get(bookmarks::ids))
         .route("/bookmarks/{id}", put(bookmarks::add).delete(bookmarks::remove))
+        .route("/meme-bookmarks", get(bookmarks::meme_list))
+        .route("/meme-bookmarks/ids", get(bookmarks::meme_ids))
+        .route("/meme-bookmarks/{id}", put(bookmarks::meme_add).delete(bookmarks::meme_remove))
         .route("/boards", get(reading::boards))
         .route("/b/{board}", get(reading::board))
+        .route("/search", get(reading::search))
+        .route("/archive-search", get(reading::archive_search))
         .route("/a/{board}/{pid}", get(reading::article))
         .route("/a/{board}/{pid}/images", get(images::article_images))
-        .route("/img/{id}", get(images::image));
+        .route("/lp/{id}", get(reading::preview_image))
+        .route("/img/{id}", get(images::image))
+        .route("/a/{board}/{pid}/img/{id}", get(images::cold_image));
     let app = Router::new()
         .nest("/api/m", api)
         .route("/healthz", get(|| async { Json(serde_json::json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })) }))

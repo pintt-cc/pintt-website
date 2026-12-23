@@ -5,7 +5,7 @@
 ## 日常
 
 - **後台「維運」頁**：各服務狀態、主機資源、日誌、重啟（白名單內的服務、每個 60 秒內只能重啟一次）、ntfy 設定。
-- **後台「儲存與備份」頁**：最近的備份、立即備份、R2／WebDAV 金鑰、異地備份連線測試。
+- **後台「儲存與備份」頁**：最近的備份、立即備份、R2／WebDAV 金鑰、冷儲存連線測試。
 - **ntfy 通知**：爬蟲停擺、複查落後、磁碟／記憶體、容器異常、登入失敗暴增、備份失敗、稽核鏈異常、新的刪除申請、客服新信。
   沒收到預期的通知時，見下面「通知沒來」。
 
@@ -16,8 +16,10 @@
 1. 建置機：`git pull`（或同步檔案，注意 [建置陷阱](development.md#-建置陷阱改了程式碼映像檔卻還是舊的)）。
 2. `scripts/test.sh`；有改前端就確認 `docker compose build public-web admin-web` 成功。
 3. 有新的 migration：先把檔案放到正式機 `db/migrations/`，`docker compose up -d migrate`，看 `docker logs <專案>-migrate-1`。
-4. `scripts/ship.sh <ssh 目標> <服務…>`（或 `docker save | ssh … docker load` 再 `docker compose up -d --no-build <服務>`）。
+4. `scripts/ship.sh <ssh 目標> <服務…>`（或 `docker save | ssh … docker load` 再 `docker compose up -d --no-build <服務>`，
+   之後在正式機執行 `scripts/release.sh tag <commit> <映像檔…>` 留下版本）。
 5. **確認新程式真的上線**：打新的 API／頁面，或在映像檔裡 grep 新字串。
+   出問題時 `scripts/release.sh rollback <舊 commit> <服務…>` 切回舊版（見 deploy.md「回退到舊版」）。
 6. 改了 `crates/common/src/settings.rs` → 所有 Rust 服務都要重建、部署。
 
 ## 對外公開的設定
@@ -47,19 +49,19 @@ curl -s https://<網域>/api/m/config        # 註冊設定：turnstile_site_key
 
 新網域寄來的信常被判成垃圾信：系統也會收垃圾信匣（後台標「垃圾信」），但最好在信箱服務把寄件人標成「不是垃圾信」。
 
-## 異地備份（WebDAV）
+## 冷儲存（WebDAV）
 
 1. 例如 Koofr：帳號設定產生「應用程式密碼」（不是登入密碼）。
 2. 後台「儲存與備份」填 WebDAV 帳號、密碼，按「測試連線」（寫入、讀回、刪除）。
 3. 「網站設定」→「備份」打開 `offsite.enabled`。下一次每日備份完成後會複製過去，圖片在背景陸續上傳。
 
-改用異地、不再用 R2 存資料庫備份後，R2 上舊的資料庫備份可以這樣刪掉（只刪 `backups/` 底下，圖片不受影響）：
+改用冷儲存、不再用 R2 存資料庫備份後，R2 上舊的資料庫備份可以這樣刪掉（只刪 `backups/` 底下，圖片不受影響）：
 
 ```sh
 docker compose run --rm --no-deps backup delete-r2-backups
 ```
 
-**`secrets/backup_key` 一定要另外離線保存。** 沒有它，所有備份（本機、R2、異地）都解不開。
+**`secrets/backup_key` 一定要另外離線保存。** 沒有它，所有備份（本機、R2、冷儲存）都解不開。
 
 ## 出問題時怎麼查
 
@@ -83,11 +85,11 @@ docker compose run --rm --no-deps backup delete-r2-backups
 - 某個圖床從正式機整個連不上（路由問題）：用 [pintt-catch](https://github.com/pintt-cc/pintt-catch) 代抓，設定 `imager.catch.*`（見 deploy.md）。
 - 新圖床要加進白名單（`archive.image_hosts`），前端的直連規則在 `web/public/lib/format.ts`。
 
-### 異地備份連線測試失敗
+### 冷儲存連線測試失敗
 
 - 「HTTP 401」：帳號或應用程式密碼錯誤。
 - 「逾時」：先從正式機 `curl -sI <WebDAV 網址>` 確認連得到；連得到就再按一次測試（服務端偶爾很慢）。
-- 測試成功但沒有異地備份：`offsite.enabled` 沒打開。
+- 測試成功但沒有冷儲存：`offsite.enabled` 沒打開。
 
 ### Google Search Console 顯示 sitemap「無法擷取」
 

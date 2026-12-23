@@ -39,6 +39,7 @@ for f in /migrations/*.sql; do
       -v admin_pw="$(cat /run/secrets/db_admin_pw)" \
       -v notifier_pw="$(cat /run/secrets/db_notifier_pw)" \
       -v member_pw="$(cat /run/secrets/db_member_pw)" \
-      -v backup_pw="$(cat /run/secrets/db_backup_pw)"
+      -v backup_pw="$(cat /run/secrets/db_backup_pw)" \
+      -v seo_pw="$(cat /run/secrets/db_seo_pw)"
 done
 echo "資料庫結構已是最新"

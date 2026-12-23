@@ -1634,6 +1634,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "hex",
  "hmac",
  "pintt-common",
@@ -1656,6 +1657,7 @@ dependencies = [
  "chrono",
  "getrandom 0.4.3",
  "hex",
+ "regex",
  "serde",
  "serde_json",
  "sqlx",
@@ -1676,6 +1678,7 @@ dependencies = [
  "regex",
  "reqwest",
  "scraper",
+ "serde_json",
  "sha2",
  "sqlx",
  "tokio",
@@ -1780,6 +1783,23 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "pintt-seo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "pintt-common",
+ "reqwest",
+ "serde_json",
  "sqlx",
  "tokio",
  "tracing",

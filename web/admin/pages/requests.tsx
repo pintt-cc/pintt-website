@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fmtTime, get, post } from "@/lib/api";
+import { shownFor, useLatest } from "@/lib/latest";
 import { can, useMe } from "@/lib/me";
 
 const KIND: Record<string, string> = { article: "刪除文章", pushes: "遮蔽本篇推文", user: "遮蔽全站文章與推文" };
@@ -29,18 +30,29 @@ function effect(c: any) {
 export default function Requests() {
   const me = useMe();
   const [status, setStatus] = useState("open");
-  const [items, setItems] = useState<any[]>([]);
+  // 列表和它的查詢條件綁在一起：切換篩選或翻頁後，新資料回來之前不顯示上一個條件的列（那些列的操作已經不對了）
+  const [list, setList] = useState<{ key: string; items: any[] } | null>(null);
   const [open, setOpen] = useState(0);
   const [offset, setOffset] = useState(0);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
 
+  const begin = useLatest();
+  // 目前的篩選與頁次。load 一律讀這裡：送出動作後才回來的重新整理，要整理的是「現在」的畫面，
+  // 不是按下按鈕當時的那一頁；比較晚回來的舊要求丟掉
+  const view = useRef({ status, offset });
+  view.current = { status, offset };
   const load = useCallback(() => {
+    const { status, offset } = view.current;
+    const key = `${status}@${offset}`;
+    const fresh = begin();
     get(`/requests?status=${status}&offset=${offset}`)
-      .then((r) => { setItems(r.items); setOpen(r.open); setErr(""); })
-      .catch((e) => setErr(e.message));
-  }, [status, offset]);
-  useEffect(() => load(), [load]);
+      .then((r) => { if (fresh()) { setList({ key, items: r.items }); setOpen(r.open); setErr(""); } })
+      // 失敗：這個條件下沒有可信的資料，連原本的列也不留（可能已經過時，不能再讓人操作）
+      .catch((e) => { if (fresh()) { setList(null); setErr(e.message); } });
+  }, [begin]);
+  useEffect(() => { setErr(""); load(); }, [status, offset, load]);
+  const items = shownFor(list, `${status}@${offset}`);
 
   const act = async (c: any, action: "approve" | "reject" | "revert") => {
     const label = { approve: "通過", reject: c.status === "applied" ? "駁回並還原" : "駁回", revert: "撤銷並還原" }[action];
@@ -66,7 +78,7 @@ export default function Requests() {
         ))}
       </div>
       {err && <p className="error">{err}</p>}
-      {items.length === 0 ? <p className="muted">沒有案件。</p> : (
+      {items === null ? (!err && <p className="loading">載入中…</p>) : items.length === 0 ? <p className="muted">沒有案件。</p> : (
         <table>
           <thead><tr><th>#</th><th>申請</th><th>對象</th><th>原因與證明</th><th>狀態</th>{reviewer && <th></th>}</tr></thead>
           <tbody>
@@ -118,7 +130,7 @@ export default function Requests() {
       )}
       <div className="filters">
         {offset > 0 && <button className="secondary" onClick={() => setOffset(Math.max(0, offset - 50))}>上一頁</button>}
-        {items.length === 50 && <button className="secondary" onClick={() => setOffset(offset + 50)}>下一頁</button>}
+        {items?.length === 50 && <button className="secondary" onClick={() => setOffset(offset + 50)}>下一頁</button>}
       </div>
     </div>
   );

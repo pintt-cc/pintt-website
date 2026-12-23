@@ -1,15 +1,24 @@
 // 收藏按鈕（只有登入的會員看得到）
 import { useState } from "react";
-import { useBookmark } from "@/lib/bookmarks";
+import { useBookmark, useMemeBookmark } from "@/lib/bookmarks";
 
-export default function Bookmark({ id, className }: { id: number; className?: string }) {
-  const { show, on, toggle } = useBookmark(id);
+type Props = { id: number; className?: string };
+
+export default function Bookmark(p: Props) {
+  return <Button {...p} {...useBookmark(p.id)} what="收藏這篇" />;
+}
+/** 收藏梗圖（id 是梗圖頁編號） */
+export function MemeBookmark(p: Props) {
+  return <Button {...p} {...useMemeBookmark(p.id)} what="收藏這張梗圖" />;
+}
+
+function Button({ className, show, on, toggle, what }: Props & ReturnType<typeof useBookmark> & { what: string }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   if (!show) return null;
   return (
     <button type="button" className={`bm${on ? " on" : ""}${className ? " " + className : ""}`} aria-pressed={on} disabled={busy}
-            title={err || (on ? "取消收藏" : "收藏這篇")} aria-label={on ? "取消收藏" : "收藏這篇"}
+            title={err || (on ? "取消收藏" : what)} aria-label={on ? "取消收藏" : what}
             onClick={async (e) => {
               e.preventDefault(); e.stopPropagation();
               setBusy(true); setErr("");

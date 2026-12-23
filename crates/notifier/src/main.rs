@@ -167,6 +167,42 @@ async fn run_checks(ctx: &Ctx, s: &Settings, verify_audit: bool) -> Result<Vec<C
         },
     });
 
+    let discovery_lag: Option<i64> = sqlx::query_scalar(
+        "SELECT extract(epoch FROM now() - covered_until)::bigint / 60
+           FROM archive.discovery_cursor WHERE source = 'ALLPOST'",
+    ).fetch_optional(p).await?;
+    out.push(Check {
+        key: "allpost_coverage",
+        label: "ALLPOST 掃描落後",
+        firing: s.bool("crawler.use_allpost") && discovery_lag.is_some_and(|m| m > 30),
+        detail: format!("最近連續掃完的範圍距今 {} 分鐘", discovery_lag.unwrap_or(0)),
+    });
+
+    let (full_age, site_age): (Option<i64>, Option<i64>) = sqlx::query_as(
+        r"SELECT extract(epoch FROM now() - max(finished_at) FILTER (WHERE kind = 'full'))::bigint / 60,
+                 extract(epoch FROM now() - max(finished_at) FILTER (WHERE kind = 'site' AND target = 'offsite'))::bigint / 60
+             FROM ops.backups WHERE error IS NULL AND finished_at IS NOT NULL",
+    ).fetch_one(p).await?;
+    for (key, label, enabled, age, limit) in [
+        ("backup_full_stale", "完整備份逾期", s.bool("backup.enabled"), full_age, 28 * 60),
+        ("backup_site_stale", "冷儲存網站資料備份逾期", s.bool("offsite.enabled"), site_age, 3 * 60),
+    ] {
+        out.push(Check {
+            key, label, firing: enabled && age.is_none_or(|m| m > limit),
+            detail: age.map_or_else(|| "尚無成功備份".into(), |m| format!("最近成功備份距今 {m} 分鐘")),
+        });
+    }
+    let archive_errors: i64 = sqlx::query_scalar(
+        r"SELECT count(*) FROM ops.archive_requests
+           WHERE (done_at IS NULL AND requested_at < now() - interval '10 minutes')
+              OR (done_at >= now() - interval '10 minutes' AND error IS NOT NULL
+                  AND error NOT LIKE 'not_found%' AND error NOT LIKE 'too_large%')",
+    ).fetch_one(p).await?;
+    out.push(Check {
+        key: "archive_restore_failed", label: "冷儲存取回異常", firing: archive_errors > 0,
+        detail: format!("{archive_errors} 筆取回請求逾時或近期失敗"),
+    });
+
     let overdue: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM archive.articles WHERE next_check_at < now() - interval '10 minutes' AND state IN ('watching', 'public')",
     )
@@ -240,20 +276,15 @@ async fn run_checks(ctx: &Ctx, s: &Settings, verify_audit: bool) -> Result<Vec<C
             detail: format!("15 分鐘負載 {:.2}（{} 顆 CPU，門檻 {:.2}）", h.load[2], h.cpus, limit),
         });
     }
-    if let Ok(Response::Containers { items }) = containers {
-        let bad: Vec<String> = items
-            .iter()
-            .filter(|c| {
-                let one_shot_ok = c.service == "migrate" && c.state == "exited" && c.exit_code == Some(0);
-                !one_shot_ok && (c.state != "running" || c.health.as_deref() == Some("unhealthy"))
-            })
-            .map(|c| format!("{}（{}）", c.service, c.status))
-            .collect();
+    if let Ok(Response::Containers { items, required, incomplete }) = containers {
+        // 以代理給的必要服務清單核對：容器不見了（清單是空的也一樣）也算異常，不是只看回傳的那幾個
+        let bad = proto::container_problems(&items, &required);
+        let note = if incomplete.is_empty() { String::new() } else { format!("（{} 的細節讀取逾時，狀態以容器清單為準）", incomplete.join("、")) };
         out.push(Check {
             key: "container_down",
             label: "服務異常",
             firing: !bad.is_empty(),
-            detail: if bad.is_empty() { "所有服務正常".into() } else { bad.join("、") },
+            detail: if bad.is_empty() { format!("所有服務正常{note}") } else { format!("{}{note}", bad.join("、")) },
         });
     }
     Ok(out)

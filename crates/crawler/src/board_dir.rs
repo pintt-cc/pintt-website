@@ -57,15 +57,21 @@ pub fn parse(html: &str) -> (Vec<u32>, Vec<Entry>) {
 }
 
 /// 「◎[股票] 說明」→「股票」；「◎台大電機 說明」→「台大電機」。只收含中文的、12 字以內的。
+/// 結尾的「板／版」拿掉（網站顯示時會自己加「板」）。
+/// 沒有中括號的標題常是板主寫的公告（「本板禁止買賣合購代購代刷」），只收 6 字以內的。
 pub fn short_name(desc: &str) -> Option<String> {
     let t = desc.trim().trim_start_matches(|c: char| !c.is_alphanumeric() && c != '[' && c != '［').trim_start();
-    let s = if let Some(rest) = t.strip_prefix('[').or_else(|| t.strip_prefix('［')) {
-        rest.split([']', '］']).next()?
+    let (s, max) = if let Some(rest) = t.strip_prefix('[').or_else(|| t.strip_prefix('［')) {
+        (rest.split([']', '］']).next()?, 12)
     } else {
-        t.split_whitespace().next()?
+        (t.split_whitespace().next()?, 6)
     };
     let s = s.trim();
-    let ok = !s.is_empty() && s.chars().count() <= 12 && s.chars().any(|c| !c.is_ascii()) && !s.chars().any(char::is_control);
+    let s = match s.strip_suffix('板').or_else(|| s.strip_suffix('版')) {
+        Some(x) if !x.trim().is_empty() => x.trim(),
+        _ => s,
+    };
+    let ok = !s.is_empty() && s.chars().count() <= max && s.chars().any(|c| !c.is_ascii()) && !s.chars().any(char::is_control);
     ok.then(|| s.to_string())
 }
 
@@ -134,6 +140,10 @@ mod tests {
         assert_eq!(short_name("◎台大電機 歡迎"), Some("台大電機".into()));
         assert_eq!(short_name("◎[NBA] 美國職籃"), None, "沒有中文就用英文板名");
         assert_eq!(short_name(""), None);
+        assert_eq!(short_name("◎[醫學美容版] 漂漂亮亮每一天"), Some("醫學美容".into()));
+        assert_eq!(short_name("◎公務員板"), Some("公務員".into()));
+        assert_eq!(short_name("◎本板禁止買賣合購代購代刷"), None, "沒有中括號的長句是公告");
+        assert_eq!(short_name("◎[板] 只有板"), Some("板".into()));
     }
 
     #[test]

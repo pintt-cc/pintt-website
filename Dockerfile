@@ -19,7 +19,7 @@ FROM base AS build-imager
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --release --locked -p pintt-imager && cp target/release/pintt-imager /out-bin \
- && mkdir -p /out/data/images
+ && mkdir -p /out/data/images /out/data/thumbs
 
 FROM base AS build-admin-api
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -54,6 +54,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p pintt-backup && cp target/release/pintt-backup /out-bin \
  && mkdir -p /out/backups /out/data/image-cache
 
+FROM base AS build-seo
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build --release --locked -p pintt-seo && cp target/release/pintt-seo /out-bin
+
 FROM gcr.io/distroless/cc-debian12:nonroot AS crawler
 COPY --from=build-crawler /out-bin /usr/local/bin/pintt-crawler
 USER 65532:65532
@@ -86,6 +91,8 @@ ENTRYPOINT ["/usr/local/bin/pintt-notifier"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS public-api
 COPY --from=build-public-api /out-bin /usr/local/bin/pintt-public-api
+# 唯讀掛載的卡片縮圖 volume：不論誰先建立，目錄擁有者都是 65532（imager 才寫得進去）
+COPY --from=build-imager --chown=65532:65532 /out/data/thumbs /data/thumbs
 USER 65532:65532
 EXPOSE 8082
 ENTRYPOINT ["/usr/local/bin/pintt-public-api"]
@@ -99,6 +106,11 @@ EXPOSE 8083
 ENTRYPOINT ["/usr/local/bin/pintt-member-api"]
 
 # 備份需要 pg_dump（版本須與資料庫相同），所以用 postgres 映像
+FROM gcr.io/distroless/cc-debian12:nonroot AS seo
+COPY --from=build-seo /out-bin /usr/local/bin/pintt-seo
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/pintt-seo"]
+
 FROM postgres:17.12-bookworm AS backup
 COPY --from=build-backup /out-bin /usr/local/bin/pintt-backup
 COPY --from=build-backup --chown=65532:65532 /out/backups /backups

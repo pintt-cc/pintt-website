@@ -1,13 +1,21 @@
-//! pintt-backup：資料庫備份。
+//! pintt-backup：資料庫備份與冷儲存。
 //!
-//! - 每天在設定的時間（台灣時間）用 pg_dump 備份一次；後台也能要求「立即備份」。
+//! - **完整備份**（每天，backup.hour）：pg_dump 整個資料庫（包含伺服器上保留的文章與推文）；
+//!   開了冷儲存就直接加密上傳冷儲存（保留 offsite.keep 份），上傳失敗才暫存本機並通知。
+//! - **網站資料備份**：不含文章、推文、版本、快照、連結、圖片紀錄，只有會員、設定、後台、通知、客服信、申請、
+//!   遮蔽規則、看板、冷儲存的索引紀錄等。每天存本機（保留 backup.keep 份）；開了冷儲存時另外每小時上傳一份
+//!   （保留 backup.site_offsite_keep 份）。
+//! - **舊文冷儲存**（見 archive.rs）：補回的舊文搬到冷儲存；一般文章依設定決定是否按天數搬移。會員要看時排隊取回。
+//! - **圖片冷儲存**（見 packs.rs）。
+//!
+//! 細節：
 //! - pg_dump 的輸出邊讀邊切成 32 MB 一段，每段用 backup_key（XChaCha20-Poly1305）加密，
 //!   存到本機 volume（/backups/<名稱>/）或 R2（backups/<名稱>/），最後寫一個 manifest.json。
 //!   記憶體用量固定，不受資料庫大小影響。
 //! - 每個存放位置只保留最近 N 份，舊的刪除。
-//! - 異地備份（網站設定 offsite.*，WebDAV，例如 Koofr）：備份完成後把加密的分段複製一份過去；
+//! - 冷儲存（網站設定 offsite.*，WebDAV，例如 Koofr）：備份完成後把加密的分段複製一份過去；
 //!   另外在背景把備份圖片逐張加密、約 48 MB 打成一包上傳（見 packs.rs），圖片被刪除時 7 天內從包裡拿掉；
-//!   有權限的會員要看只在異地的圖時，從包裡取回一張放進快取（ops.image_restores）。
+//!   有權限的會員要看只在冷儲存的圖時，從包裡取回一張放進快取（ops.image_restores）。
 //! - 還原：`pintt-backup decrypt <名稱>` 把解密後的 pg_dump 檔輸出到 stdout（會驗證雜湊），
 //!   再交給 pg_restore。backup_key 一定要另外離線保存，主機壞掉時才解得開。
 //!   主機整台不見時：從 WebDAV 把檔案下載回來，用 `decrypt-dir`、`decrypt-images` 解開，不需要資料庫。
@@ -31,7 +39,10 @@ mod store {
 #[path = "../../imager/src/s3.rs"]
 #[allow(dead_code)]
 mod s3;
+mod archive;
 mod packs;
+#[cfg(test)]
+mod testkit;
 mod webdav;
 
 use anyhow::{bail, Context, Result};
@@ -43,7 +54,7 @@ use s3::{S3Config, S3Store};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::Row;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use store::BlobStore;
@@ -70,7 +81,7 @@ fn part_aad(name: &str, i: usize) -> Vec<u8> {
     format!("pintt-backup:{name}:{i}").into_bytes()
 }
 
-/// 備份存放位置：本機目錄、R2、異地 WebDAV；還原時也可以是下載回來的資料夾
+/// 備份存放位置：本機目錄、R2、冷儲存 WebDAV；還原時也可以是下載回來的資料夾
 enum Target {
     Local(PathBuf),
     R2(Arc<S3Store>),
@@ -92,8 +103,7 @@ impl Target {
     async fn put(&self, name: &str, file: &str, data: Vec<u8>) -> Result<()> {
         match self {
             Target::Offsite(d) => {
-                let (d, rel) = (d.clone(), format!("db/{name}/{file}"));
-                tokio::task::spawn_blocking(move || d.put(&rel, data)).await?
+                packs::put_verified(d, &format!("db/{name}/{file}"), data).await
             }
             Target::Dir(_) => bail!("還原用的資料夾是唯讀的"),
             Target::Local(root) => {
@@ -161,14 +171,16 @@ struct Ctx {
     db_name: String,
     db_user: String,
     db_pw_file: String,
-    /// 異地圖片檔名用的 HMAC 金鑰（由 backup_key 推導，不另外保存）
+    /// 冷儲存圖片檔名用的 HMAC 金鑰（由 backup_key 推導，不另外保存）
     name_key: [u8; 32],
-    /// 本機圖片目錄（唯讀掛載），異地備份讀 storage = local 的圖
+    /// 本機圖片目錄（唯讀掛載），冷儲存讀 storage = local 的圖
     images_dir: PathBuf,
-    /// 從冷備份取回的圖片放這裡（member-api 唯讀掛載）
+    /// 從冷儲存取回的圖片放這裡（member-api 唯讀掛載）
     cache_dir: PathBuf,
     /// 目前的 WebDAV 連線（設定或金鑰變了才重建；保留已建立資料夾的快取）
     dav: tokio::sync::Mutex<Option<(String, Arc<WebDav>)>>,
+    /// 冷儲存背景寫入排隊鎖（避免網站備份、圖片打包、舊文搬移同時上傳搶頻寬逾時；不鎖前台取回讀取）
+    offsite_write: tokio::sync::Mutex<()>,
 }
 
 /// 解開資料庫裡加密存放的第三方金鑰
@@ -225,10 +237,22 @@ async fn target(ctx: &Ctx, r2_wanted: bool) -> Result<Target> {
 }
 
 /// 執行一次備份，回傳（加密後大小, 段數）
-async fn dump(ctx: &Ctx, t: &Target, name: &str) -> Result<(u64, usize, Vec<u8>)> {
+/// 網站資料備份不含的表（文章與推文相關的內容；表結構仍在，只是不含資料）
+const CONTENT_TABLES: &[&str] = &[
+    "archive.articles", "archive.pushes", "archive.article_versions",
+    "archive.snapshots", "archive.article_links", "archive.article_signatures", "archive.signatures", "archive.images",
+    "archive.image_sources", "archive.link_previews", "archive.short_links", "ops.offsite_images",
+];
+
+async fn dump(ctx: &Ctx, t: &Target, name: &str, exclude_data: &[&str]) -> Result<(u64, usize, Vec<u8>)> {
     let pw = std::fs::read_to_string(&ctx.db_pw_file).with_context(|| format!("無法讀取 {}", ctx.db_pw_file))?;
+    let mut args: Vec<String> = ["-h", &ctx.db_host, "-U", &ctx.db_user, "-d", &ctx.db_name, "-Fc", "-Z", "6", "--no-password"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend(exclude_data.iter().map(|t| format!("--exclude-table-data={t}")));
     let mut child = tokio::process::Command::new("pg_dump")
-        .args(["-h", &ctx.db_host, "-U", &ctx.db_user, "-d", &ctx.db_name, "-Fc", "-Z", "6", "--no-password"])
+        .args(&args)
         .env("PGPASSWORD", pw.trim())
         .env("PGAPPNAME", "pintt-backup")
         .stdout(std::process::Stdio::piped())
@@ -279,12 +303,28 @@ async fn dump(ctx: &Ctx, t: &Target, name: &str) -> Result<(u64, usize, Vec<u8>)
     }
     let sha = hasher.finalize().to_vec();
     let manifest = serde_json::json!({
-        "name": name, "format": "pg_dump custom (-Fc)", "parts": parts, "plain_bytes": plain,
+        "name": name, "format": "pg_dump custom (-Fc)", "parts": parts, "plain_bytes": plain, "exclude_table_data": exclude_data,
         "sha256": hex::encode(&sha), "cipher": "XChaCha20-Poly1305, key = secrets/backup_key, aad = pintt-backup:<name>:<part>",
         "created_at": Utc::now().to_rfc3339(),
     });
     t.put(name, "manifest.json", serde_json::to_vec_pretty(&manifest)?).await?;
     Ok((total, parts, sha))
+}
+
+#[tokio::test]
+async fn short_offsite_backup_upload_cannot_replace_previous_backup() {
+    let dav = Arc::new(WebDav::in_memory());
+    let target = Target::Offsite(dav.clone());
+    let previous = "pintt-full-20261221-000000";
+    let candidate = "pintt-full-20261222-000000";
+    target.put(previous, "manifest.json", vec![7; 40]).await.unwrap();
+    for file in ["part-00000.enc", "manifest.json"] {
+        dav.mem().short_put = vec![(format!("{candidate}/{file}"), 8)];
+        let err = target.put(candidate, file, vec![5; 40]).await.unwrap_err();
+        assert!(err.to_string().contains("回讀驗證失敗"));
+        assert!(!dav.mem().files.contains_key(&format!("db/{candidate}/{file}")));
+        assert_eq!(target.get(previous, "manifest.json").await.unwrap(), vec![7; 40]);
+    }
 }
 
 async fn set_status(ctx: &Ctx, ok: bool, detail: serde_json::Value) -> Result<()> {
@@ -296,122 +336,177 @@ async fn set_status(ctx: &Ctx, ok: bool, detail: serde_json::Value) -> Result<()
     Ok(())
 }
 
-async fn run_backup(ctx: &Ctx, trigger: &str) -> Result<()> {
-    let s = ctx.live.get();
-    let name = format!("pintt-{}", Utc::now().with_timezone(&taipei()).format("%Y%m%d-%H%M%S"));
-    let want_r2 = s.bool("backup.r2");
-    let id: i64 = sqlx::query_scalar("INSERT INTO ops.backups (name, target, trigger) VALUES ($1, $2, $3) RETURNING id")
-        .bind(&name)
-        .bind(if want_r2 { "r2" } else { "local" })
-        .bind(trigger)
-        .fetch_one(&ctx.pool)
-        .await?;
+/// 一份備份：記錄、匯出、上傳。回傳 Err 時已記錄在 ops.backups（error），由呼叫端決定要不要通知或改存別處。
+async fn one_backup(ctx: &Ctx, trigger: &str, kind: &str, name: &str, t: &Target, exclude: &[&str]) -> Result<u64> {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO ops.backups (name, target, trigger, kind) VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(name)
+    .bind(t.label())
+    .bind(trigger)
+    .bind(kind)
+    .fetch_one(&ctx.pool)
+    .await?;
     let t0 = std::time::Instant::now();
-    let res = async {
-        let t = target(ctx, want_r2).await?;
-        match dump(ctx, &t, &name).await {
-            Ok(r) => Ok((t, r)),
-            Err(e) => {
-                // 半途失敗：清掉已寫入的段落
-                if let Err(e2) = t.remove(&name).await {
-                    warn!(error = %e2, "清除失敗的備份段落失敗");
-                }
-                Err(e)
-            }
-        }
-    }
-    .await;
-    match res {
-        Ok((t, (bytes, parts, sha))) => {
-            sqlx::query("UPDATE ops.backups SET finished_at = now(), bytes = $2, parts = $3, sha256 = $4 WHERE id = $1")
-                .bind(id)
-                .bind(bytes as i64)
-                .bind(parts as i32)
-                .bind(&sha)
-                .execute(&ctx.pool)
-                .await?;
-            info!(name, target = t.label(), mb = bytes >> 20, secs = t0.elapsed().as_secs(), "備份完成");
-            let removed = prune(ctx, &t, s.int("backup.keep")).await.unwrap_or_else(|e| {
-                warn!(error = %e, "刪除舊備份失敗");
-                0
-            });
-            if s.bool("offsite.enabled") {
-                copy_offsite(ctx, id, &t, &name, parts).await?;
-            }
-            set_status(ctx, true, serde_json::json!({
-                "message": format!("備份完成：{name}（{:.1} MB，{} 秒）", bytes as f64 / 1048576.0, t0.elapsed().as_secs()),
-                "name": name, "removed_old": removed,
-            }))
-            .await
+    match dump(ctx, t, name, exclude).await {
+        Ok((bytes, parts, sha)) => {
+            let offsite_at = matches!(t, Target::Offsite(_));
+            sqlx::query(
+                "UPDATE ops.backups SET finished_at = now(), bytes = $2, parts = $3, sha256 = $4,
+                        offsite_at = CASE WHEN $5 THEN now() END WHERE id = $1",
+            )
+            .bind(id)
+            .bind(bytes as i64)
+            .bind(parts as i32)
+            .bind(&sha)
+            .bind(offsite_at)
+            .execute(&ctx.pool)
+            .await?;
+            info!(name, kind, target = t.label(), mb = bytes >> 20, secs = t0.elapsed().as_secs(), "備份完成");
+            Ok(bytes)
         }
         Err(e) => {
-            let msg: String = format!("{e:#}").chars().take(900).collect();
-            warn!(name, error = %msg, "備份失敗");
-            sqlx::query("UPDATE ops.backups SET finished_at = now(), error = $2 WHERE id = $1").bind(id).bind(&msg).execute(&ctx.pool).await?;
-            enqueue(&ctx.pool, "alert", "alert.backup_failed", "💾 資料庫備份失敗", &msg, 4, &["floppy_disk", "warning"]).await?;
-            set_status(ctx, false, serde_json::json!({ "message": format!("備份失敗：{msg}"), "name": name })).await
-        }
-    }
-}
-
-/// 把剛完成的備份（已加密的分段）複製一份到異地，再刪掉異地超過保留數量的舊備份。
-/// 失敗只記錄與通知，不影響主要備份。
-async fn copy_offsite(ctx: &Ctx, id: i64, from: &Target, name: &str, parts: usize) -> Result<()> {
-    let t0 = std::time::Instant::now();
-    let to = match offsite(ctx).await {
-        Ok(d) => Target::Offsite(d),
-        Err(e) => return offsite_failed(ctx, id, name, e).await,
-    };
-    let res = async {
-        for i in 0..parts {
-            let f = format!("part-{i:05}.enc");
-            to.put(name, &f, from.get(name, &f).await?).await?;
-        }
-        // manifest 最後寫：有 manifest 才代表這份完整
-        to.put(name, "manifest.json", from.get(name, "manifest.json").await?).await
-    }
-    .await;
-    if let Err(e) = res {
-        if let Err(e2) = to.remove(name).await {
-            warn!(error = %e2, "清除異地不完整的備份失敗");
-        }
-        return offsite_failed(ctx, id, name, e).await;
-    }
-    sqlx::query("UPDATE ops.backups SET offsite_at = now(), offsite_error = NULL WHERE id = $1").bind(id).execute(&ctx.pool).await?;
-    info!(name, secs = t0.elapsed().as_secs(), "異地備份完成");
-    let keep = ctx.live.get().int("offsite.keep");
-    let old: Vec<(i64, String)> = sqlx::query(
-        r"SELECT id, name FROM ops.backups
-           WHERE offsite_at IS NOT NULL AND offsite_deleted_at IS NULL
-           ORDER BY started_at DESC OFFSET $1",
-    )
-    .bind(keep)
-    .fetch_all(&ctx.pool)
-    .await?
-    .into_iter()
-    .map(|r| (r.get("id"), r.get("name")))
-    .collect();
-    for (old_id, old_name) in old {
-        match to.remove(&old_name).await {
-            Ok(()) => {
-                sqlx::query("UPDATE ops.backups SET offsite_deleted_at = now() WHERE id = $1").bind(old_id).execute(&ctx.pool).await?;
-                info!(name = old_name, "刪除異地的舊備份");
+            // 半途失敗：清掉已寫入的段落
+            if let Err(e2) = t.remove(name).await {
+                warn!(error = %e2, "清除失敗的備份段落失敗");
             }
-            Err(e) => warn!(name = old_name, error = %e, "刪除異地的舊備份失敗"),
+            let msg: String = format!("{e:#}").chars().take(900).collect();
+            sqlx::query("UPDATE ops.backups SET finished_at = now(), error = $2 WHERE id = $1").bind(id).bind(&msg).execute(&ctx.pool).await?;
+            Err(e)
         }
     }
+}
+
+async fn run_backup(ctx: &Ctx, trigger: &str) -> Result<()> {
+    let s = ctx.live.get();
+    let stamp = Utc::now().with_timezone(&taipei()).format("%Y%m%d-%H%M%S").to_string();
+    let t0 = std::time::Instant::now();
+    let mut problems: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1. 完整備份：冷儲存（沒開冷儲存就照舊存 R2 或本機）
+    let full = format!("pintt-{stamp}");
+    let offsite_on = s.bool("offsite.enabled");
+    let primary = if offsite_on {
+        match offsite(ctx).await {
+            Ok(d) => Ok(Target::Offsite(d)),
+            Err(e) => Err(e),
+        }
+    } else {
+        target(ctx, s.bool("backup.r2")).await
+    };
+    let full_ok = match primary {
+        Ok(t) => {
+            let _write_guard = if offsite_on { Some(ctx.offsite_write.lock().await) } else { None };
+            match one_backup(ctx, trigger, "full", &full, &t, &[]).await {
+                Ok(bytes) => {
+                    notes.push(format!("完整備份 {full}（{:.1} MB，{}）", bytes as f64 / 1048576.0, t.label()));
+                    let keep = if offsite_on { s.int("offsite.keep") } else { s.int("backup.keep") };
+                    if let Err(e) = prune(ctx, &t, "full", keep).await {
+                        warn!(error = %e, "刪除舊的完整備份失敗");
+                    }
+                    if offsite_on {
+                        // 冷儲存成功：本機不留完整備份（只留網站資料）
+                        if let Err(e) = prune(ctx, &Target::Local(ctx.local.clone()), "full", 0).await {
+                            warn!(error = %e, "刪除本機的完整備份失敗");
+                        }
+                    }
+                    true
+                }
+                Err(e) => {
+                    problems.push(format!("完整備份失敗：{e:#}"));
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            problems.push(format!("冷儲存連線失敗：{e:#}"));
+            false
+        }
+    };
+    // 冷儲存失敗：暫存本機，下次冷儲存成功時刪掉
+    if !full_ok && offsite_on {
+        let name = format!("pintt-{}", Utc::now().with_timezone(&taipei()).format("%Y%m%d-%H%M%S"));
+        match one_backup(ctx, trigger, "full", &name, &Target::Local(ctx.local.clone()), &[]).await {
+            Ok(_) => notes.push(format!("完整備份暫存本機：{name}")),
+            Err(e) => problems.push(format!("暫存本機也失敗：{e:#}")),
+        }
+    }
+
+    // 2. 網站資料備份：本機
+    let site = format!("pintt-site-{stamp}");
+    let local = Target::Local(ctx.local.clone());
+    match one_backup(ctx, trigger, "site", &site, &local, CONTENT_TABLES).await {
+        Ok(bytes) => {
+            notes.push(format!("網站資料 {site}（{:.1} MB）", bytes as f64 / 1048576.0));
+            if let Err(e) = prune(ctx, &local, "site", s.int("backup.keep")).await {
+                warn!(error = %e, "刪除舊的網站資料備份失敗");
+            }
+        }
+        Err(e) => problems.push(format!("網站資料備份失敗：{e:#}")),
+    }
+
+    let secs = t0.elapsed().as_secs();
+    if problems.is_empty() {
+        set_status(ctx, true, serde_json::json!({ "message": format!("備份完成（{secs} 秒）：{}", notes.join("；")), "name": full })).await
+    } else {
+        let msg: String = problems.join("；").chars().take(900).collect();
+        warn!(error = %msg, "備份有問題");
+        enqueue(&ctx.pool, "alert", "alert.backup_failed", "💾 資料庫備份失敗", &msg, 4, &["floppy_disk", "warning"]).await?;
+        set_status(ctx, false, serde_json::json!({ "message": format!("備份有問題：{msg}"), "name": full })).await
+    }
+}
+
+/// 網站資料備份上傳冷儲存一份，刪掉超過保留數量的舊的
+async fn site_offsite(ctx: &Ctx, trigger: &str) -> Result<()> {
+    let _write_guard = ctx.offsite_write.lock().await;
+    let s = ctx.live.get();
+    let t = Target::Offsite(offsite(ctx).await?);
+    let name = format!("pintt-site-{}", Utc::now().with_timezone(&taipei()).format("%Y%m%d-%H%M%S"));
+    one_backup(ctx, trigger, "site", &name, &t, CONTENT_TABLES).await?;
+    prune(ctx, &t, "site", s.int("backup.site_offsite_keep")).await?;
     Ok(())
 }
 
-async fn offsite_failed(ctx: &Ctx, id: i64, name: &str, e: anyhow::Error) -> Result<()> {
-    let msg: String = format!("{e:#}").chars().take(900).collect();
-    warn!(name, error = %msg, "異地備份失敗");
-    sqlx::query("UPDATE ops.backups SET offsite_error = $2 WHERE id = $1").bind(id).bind(&msg).execute(&ctx.pool).await?;
-    enqueue(&ctx.pool, "alert", "alert.offsite_failed", "💾 異地備份失敗", &msg, 4, &["floppy_disk", "warning"]).await?;
-    Ok(())
+const ALERT_AFTER_FAILS: u32 = 2;
+
+/// 背景工作：開了冷儲存時，網站資料每小時上傳一份
+async fn site_loop(ctx: Arc<Ctx>) {
+    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    let mut consec_fails = 0u32;
+    let mut alerted = false;
+    loop {
+        let s = ctx.live.get();
+        let due = s.bool("offsite.enabled")
+            && sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                "SELECT max(started_at) FROM ops.backups WHERE kind = 'site' AND target = 'offsite' AND error IS NULL AND finished_at IS NOT NULL",
+            )
+            .fetch_one(&ctx.pool)
+            .await
+            .map(|t| t.is_none_or(|t| Utc::now() - t > Duration::minutes(55)))
+            .unwrap_or(false);
+        if due {
+            match site_offsite(&ctx, "schedule").await {
+                Ok(()) => {
+                    consec_fails = 0;
+                    alerted = false;
+                }
+                Err(e) => {
+                    consec_fails = consec_fails.saturating_add(1);
+                    let msg: String = format!("{e:#}").chars().take(500).collect();
+                    warn!(error = %msg, consec_fails, "網站資料上傳冷儲存失敗");
+                    if consec_fails >= ALERT_AFTER_FAILS && !alerted {
+                        let _ = enqueue(&ctx.pool, "alert", "alert.backup_failed", "💾 網站資料備份上傳失敗", &msg, 4, &["floppy_disk", "warning"]).await;
+                        alerted = true;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    }
 }
 
-// ---------- 異地備份：圖片 ----------
+// ---------- 冷儲存：圖片 ----------
 
 fn derive_name_key(backup_key_file: &str) -> Result<[u8; 32]> {
     let raw = std::fs::read_to_string(backup_key_file).with_context(|| format!("無法讀取 {backup_key_file}"))?;
@@ -421,7 +516,7 @@ fn derive_name_key(backup_key_file: &str) -> Result<[u8; 32]> {
     Ok(h.finalize().into())
 }
 
-/// 異地檔名：HMAC(name_key, storage_key)。不用原本的內容雜湊，WebDAV 那邊就無法拿雜湊比對出是哪張圖
+/// 冷儲存檔名：HMAC(name_key, storage_key)。不用原本的內容雜湊，WebDAV 那邊就無法拿雜湊比對出是哪張圖
 fn remote_name(name_key: &[u8; 32], storage_key: &str) -> String {
     let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(name_key).expect("HMAC 接受任意長度的金鑰");
     m.update(storage_key.as_bytes());
@@ -494,48 +589,84 @@ async fn maybe_test(ctx: &Ctx) -> Result<()> {
     }
 }
 
-/// 背景工作：處理測試要求；開啟異地備份圖片時，持續把新圖上傳、把已刪除的圖從異地刪掉
+/// 圖片冷儲存的狀態文字：讀不到、還沒備份的張數要講出來，不能說成全部備份好了
+fn offsite_message(more: bool, unreadable: i64) -> String {
+    match (more, unreadable) {
+        (true, 0) => "圖片打包上傳中…".to_string(),
+        (true, n) => format!("圖片打包上傳中…（另有 {n} 張暫時讀不到，會自動重試）"),
+        (false, 0) => "圖片已全部備份（未滿一包的會在 6 小時內上傳）".to_string(),
+        (false, n) => format!("有 {n} 張圖片暫時讀不到、還沒備份，會自動重試；其餘已備份（未滿一包的會在 6 小時內上傳）"),
+    }
+}
+
+/// 背景工作：處理測試要求；開啟冷儲存圖片時，持續把新圖上傳、把已刪除的圖從冷儲存刪掉
 async fn offsite_loop(ctx: Arc<Ctx>) {
-    let mut skip = HashSet::new();
+    let mut retry = packs::Retry::default();
     let mut next = tokio::time::Instant::now();
-    let mut healthy = true;
+    let mut consec_fails = 0u32;
+    let mut alerted = false;
+    let mut compact_alerted = false;
+    let mut last_unreadable = 0i64;
     loop {
         if let Err(e) = maybe_test(&ctx).await {
-            warn!(error = %e, "異地備份連線測試失敗");
+            warn!(error = %e, "冷儲存連線測試失敗");
         }
         let s = ctx.live.get();
         if s.bool("offsite.enabled") && s.bool("offsite.images") && tokio::time::Instant::now() >= next {
             let res = async {
+                let _write_guard = ctx.offsite_write.lock().await;
                 let d = offsite(&ctx).await?;
                 packs::relocate_flat_packs(&ctx, &d).await?;
                 let del = packs::mark_gone(&ctx, &d).await?;
-                let compacted = packs::compact_one(&ctx, &d).await?;
-                let (up, more) = packs::pack_images(&ctx, &d, &mut skip).await?;
-                anyhow::Ok((up, del, more || compacted))
+                packs::sweep_trash(&ctx, &d).await?;
+                // 某一包沒辦法安全重寫不影響新圖打包（它會記在那一包上，過幾小時再試）
+                let compact = packs::compact_one(&ctx, &d).await?;
+                let p = packs::pack_images(&ctx, &d, &mut retry, Utc::now()).await?;
+                anyhow::Ok((p, del, compact))
             }
             .await;
             match res {
-                Ok((up, del, more)) => {
+                Ok((p, del, compact)) => {
+                    let (up, more) = (p.images, p.more || compact == packs::Compact::Done);
                     if up + del > 0 {
-                        info!(packed = up, gone = del, "異地備份圖片");
+                        info!(packed = up, gone = del, "冷儲存圖片");
                     }
-                    if up + del > 0 || !healthy {
-                        let msg = if more { "圖片打包上傳中…" } else { "圖片已全部備份（未滿一包的會在 6 小時內上傳）" };
-                        if let Err(e) = offsite_status(&ctx, true, serde_json::json!({ "message": msg }), false).await {
-                            warn!(error = %e, "更新異地備份狀態失敗");
+                    match &compact {
+                        packs::Compact::Failed(msg) => {
+                            if !compact_alerted {
+                                let _ = enqueue(&ctx.pool, "alert", "alert.offsite_failed", "💾 冷儲存圖片包無法重寫", msg, 4, &["floppy_disk", "warning"]).await;
+                                compact_alerted = true;
+                            }
+                            let m = format!("有圖片包無法重寫（已刪除的圖還在冷儲存，稍後再試）：{msg}");
+                            if let Err(e) = offsite_status(&ctx, false, serde_json::json!({ "message": m }), false).await {
+                                warn!(error = %e, "更新冷儲存狀態失敗");
+                            }
+                        }
+                        packs::Compact::Done => compact_alerted = false,
+                        packs::Compact::Idle => {}
+                    }
+                    if !matches!(compact, packs::Compact::Failed(_)) && (up + del > 0 || consec_fails > 0 || p.unreadable != last_unreadable) {
+                        let msg = offsite_message(more, p.unreadable);
+                        if let Err(e) = offsite_status(&ctx, true, serde_json::json!({ "message": msg, "unreadable": p.unreadable }), false).await {
+                            warn!(error = %e, "更新冷儲存狀態失敗");
                         }
                     }
-                    healthy = true;
+                    last_unreadable = p.unreadable;
+                    consec_fails = 0;
+                    alerted = false;
                     next = tokio::time::Instant::now() + std::time::Duration::from_secs(if more { 1 } else { 600 });
                 }
                 Err(e) => {
+                    consec_fails = consec_fails.saturating_add(1);
                     let msg: String = format!("{e:#}").chars().take(500).collect();
-                    warn!(error = %msg, "異地備份圖片失敗，10 分鐘後再試");
-                    if healthy {
-                        let _ = enqueue(&ctx.pool, "alert", "alert.offsite_failed", "💾 異地備份圖片失敗", &msg, 4, &["floppy_disk", "warning"]).await;
+                    warn!(error = %msg, consec_fails, "冷儲存圖片失敗，10 分鐘後再試");
+                    if consec_fails >= ALERT_AFTER_FAILS {
+                        if !alerted {
+                            let _ = enqueue(&ctx.pool, "alert", "alert.offsite_failed", "💾 冷儲存圖片失敗", &msg, 4, &["floppy_disk", "warning"]).await;
+                            alerted = true;
+                        }
+                        let _ = offsite_status(&ctx, false, serde_json::json!({ "message": format!("圖片同步失敗：{msg}") }), false).await;
                     }
-                    let _ = offsite_status(&ctx, false, serde_json::json!({ "message": format!("圖片同步失敗：{msg}") }), false).await;
-                    healthy = false;
                     next = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
                 }
             }
@@ -545,7 +676,7 @@ async fn offsite_loop(ctx: Arc<Ctx>) {
     }
 }
 
-/// 背景工作：處理「從冷備份取回圖片」的要求，並清掉閒置太久的快取
+/// 背景工作：處理「從冷儲存取回圖片」的要求，並清掉閒置太久的快取
 async fn restore_loop(ctx: Arc<Ctx>) {
     let mut last_clean = tokio::time::Instant::now() - std::time::Duration::from_secs(3600);
     loop {
@@ -632,14 +763,15 @@ async fn delete_r2_backups(ctx: &Ctx) -> Result<()> {
 }
 
 /// 同一個存放位置只保留最近 keep 份成功的備份
-async fn prune(ctx: &Ctx, t: &Target, keep: i64) -> Result<u64> {
+async fn prune(ctx: &Ctx, t: &Target, kind: &str, keep: i64) -> Result<u64> {
     let old: Vec<(i64, String)> = sqlx::query(
         r"SELECT id, name FROM ops.backups
-           WHERE target = $1 AND error IS NULL AND finished_at IS NOT NULL AND deleted_at IS NULL
-           ORDER BY started_at DESC OFFSET $2",
+           WHERE target = $1 AND kind = $2 AND error IS NULL AND finished_at IS NOT NULL AND deleted_at IS NULL
+           ORDER BY started_at DESC OFFSET $3",
     )
     .bind(t.label())
-    .bind(keep)
+    .bind(kind)
+    .bind(keep.max(0))
     .fetch_all(&ctx.pool)
     .await?
     .into_iter()
@@ -648,19 +780,22 @@ async fn prune(ctx: &Ctx, t: &Target, keep: i64) -> Result<u64> {
     let mut n = 0;
     for (id, name) in old {
         t.remove(&name).await?;
-        sqlx::query("UPDATE ops.backups SET deleted_at = now() WHERE id = $1").bind(id).execute(&ctx.pool).await?;
+        sqlx::query("UPDATE ops.backups SET deleted_at = now(), offsite_deleted_at = CASE WHEN target = 'offsite' THEN now() END WHERE id = $1")
+            .bind(id)
+            .execute(&ctx.pool)
+            .await?;
         info!(name, "刪除舊備份");
         n += 1;
     }
     Ok(n)
 }
 
-/// 該不該備份：後台要求立即備份，或到了每天的時間、而且最近 20 小時內沒有成功的備份
+/// 該不該備份：後台要求立即備份，或今天的排定時間已到、且尚無成功備份。
 async fn due(ctx: &Ctx) -> Result<Option<&'static str>> {
     let r = sqlx::query(
         r"SELECT requested_at, checked_at,
-                 (SELECT max(started_at) FROM ops.backups WHERE error IS NULL AND finished_at IS NOT NULL) AS last_ok,
-                 (SELECT max(started_at) FROM ops.backups) AS last_try
+                 (SELECT max(finished_at) FROM ops.backups WHERE kind = 'full' AND error IS NULL AND finished_at IS NOT NULL) AS last_ok,
+                 (SELECT max(started_at) FROM ops.backups WHERE kind = 'full') AS last_try
             FROM ops.status WHERE component = 'backup'",
     )
     .fetch_one(&ctx.pool)
@@ -677,10 +812,24 @@ async fn due(ctx: &Ctx) -> Result<Option<&'static str>> {
     let now = Utc::now();
     let last_ok: Option<DateTime<Utc>> = r.get("last_ok");
     let last_try: Option<DateTime<Utc>> = r.get("last_try");
-    let in_hour = now.with_timezone(&taipei()).hour() as i64 == s.int("backup.hour");
-    // 失敗後 1 小時內不重試（避免同一個小時內一直失敗一直重試）
-    let recent_try = last_try.is_some_and(|t| now - t < Duration::hours(1));
-    Ok((in_hour && last_ok.is_none_or(|t| now - t > Duration::hours(20)) && !recent_try).then_some("schedule"))
+    Ok(full_backup_due(now, s.int("backup.hour") as u32, last_ok, last_try).then_some("schedule"))
+}
+
+fn full_backup_due(now: DateTime<Utc>, hour: u32, last_ok: Option<DateTime<Utc>>, last_try: Option<DateTime<Utc>>) -> bool {
+    let local = now.with_timezone(&taipei());
+    local.hour() >= hour
+        && last_ok.is_none_or(|t| t.with_timezone(&taipei()).date_naive() != local.date_naive())
+        && last_try.is_none_or(|t| now - t >= Duration::hours(1))
+}
+
+#[test]
+fn backup_retries_after_the_scheduled_hour() {
+    let now = DateTime::parse_from_rfc3339("2026-12-22T05:10:00+08:00").unwrap().to_utc();
+    assert!(!full_backup_due(now, 6, None, None));
+    assert!(!full_backup_due(now, 4, None, Some(now - Duration::minutes(50))));
+    assert!(full_backup_due(now, 4, None, Some(now - Duration::minutes(61))));
+    assert!(!full_backup_due(now, 4, Some(now - Duration::minutes(45)), None));
+    assert!(full_backup_due(now, 4, Some(now - Duration::days(1)), None));
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -733,6 +882,11 @@ async fn main() -> Result<()> {
             let cipher = Cipher::from_file(&env("BACKUP_KEY_FILE", None)?)?;
             return decrypt(&cipher, &Target::Dir(PathBuf::from(dir)), None).await;
         }
+        Some("decrypt-archive") => {
+            let dir = args.get(1).context("用法：pintt-backup decrypt-archive <下載回來的 archive 資料夾，或它底下的 packs 資料夾>（每篇一行 JSON 輸出到 stdout）")?;
+            let cipher = Cipher::from_file(&env("BACKUP_KEY_FILE", None)?)?;
+            return archive::decrypt_archive(&cipher, Path::new(dir));
+        }
         Some("decrypt-images") => {
             let (Some(src), Some(dst)) = (args.get(1), args.get(2)) else {
                 bail!("用法：pintt-backup decrypt-images <下載回來的 images 資料夾> <輸出資料夾>");
@@ -751,8 +905,8 @@ async fn main() -> Result<()> {
         .username(&db_user)
         .password(pw.trim())
         .application_name("pintt-backup");
-    // 每日備份、異地圖片同步、取回、設定監看各用一條連線（角色上限 6）
-    let pool = PgPoolOptions::new().max_connections(4).connect_with(opts).await?;
+    // 每日備份、冷儲存圖片同步、圖片取回、舊文搬移與取回、網站資料、設定監看共用；pg_dump 另外用自己的連線（角色上限 8）
+    let pool = PgPoolOptions::new().max_connections(5).connect_with(opts).await?;
     let backup_key_file = env("BACKUP_KEY_FILE", None)?;
     let ctx = Arc::new(Ctx {
         live: pintt_common::settings::Live::start(pool.clone()).await?,
@@ -768,6 +922,7 @@ async fn main() -> Result<()> {
         images_dir: PathBuf::from(env("IMAGE_DIR", Some("/data/images"))?),
         cache_dir: PathBuf::from(env("IMAGE_CACHE_DIR", Some("/data/image-cache"))?),
         dav: tokio::sync::Mutex::new(None),
+        offsite_write: tokio::sync::Mutex::new(()),
     });
 
     match args.first().map(String::as_str) {
@@ -782,12 +937,52 @@ async fn main() -> Result<()> {
             return decrypt(&ctx.cipher, &t, Some(name)).await;
         }
         Some("now") => return run_backup(&ctx, "manual").await,
+        Some("site-now") => return site_offsite(&ctx, "manual").await,
+        Some("rebuild-archive-index") => {
+            anyhow::ensure!(args.iter().skip(1).all(|arg| arg == "--allow-missing"),
+                "用法：rebuild-archive-index [--allow-missing]");
+            return archive::rebuild_index(&ctx, args.iter().any(|arg| arg == "--allow-missing")).await;
+        }
+        Some("archive-once") => {
+            // 只搬一批（驗證用；平常由背景工作處理）
+            let d = offsite(&ctx).await?;
+            let n = archive::evict_batch(&ctx, &d, ctx.live.get().int("archive.keep_days")).await?;
+            eprintln!("搬走 {n} 篇");
+            return Ok(());
+        }
         Some("delete-r2-backups") => return delete_r2_backups(&ctx).await,
-        Some(other) => bail!("不認得的指令 {other}（可用：decrypt、decrypt-dir、decrypt-images、now、delete-r2-backups）"),
+        Some("delete-old-content") => {
+            // 0045 的「內容增量」已停用（改成舊文冷儲存），冷儲存上留下的 content/ 資料夾整個刪掉
+            let d = offsite(&ctx).await?;
+            tokio::task::spawn_blocking(move || d.delete("content")).await??;
+            eprintln!("已刪除冷儲存上的 content/");
+            return Ok(());
+        }
+        Some("delete-offsite") => {
+            // 刪掉冷儲存上指定的資料庫備份（db/<名稱>）：保留份數管不到的舊副本、或不完整的備份
+            let name = args.get(1).context("用法：pintt-backup delete-offsite <備份名稱>")?;
+            safe_rel(name)?;
+            anyhow::ensure!(!name.contains('/') && name.starts_with("pintt-"), "備份名稱不合法");
+            Target::Offsite(offsite(&ctx).await?).remove(name).await?;
+            let n = sqlx::query(
+                "UPDATE ops.backups SET offsite_deleted_at = now(), deleted_at = CASE WHEN target = 'offsite' THEN now() ELSE deleted_at END
+                  WHERE name = $1",
+            )
+            .bind(name)
+            .execute(&ctx.pool)
+            .await?
+            .rows_affected();
+            eprintln!("已刪除冷儲存上的 db/{name}（更新 {n} 筆紀錄）");
+            return Ok(());
+        }
+        Some(other) => bail!("不認得的指令 {other}（可用：decrypt、decrypt-dir、decrypt-images、decrypt-archive、now、site-now、archive-once、rebuild-archive-index、delete-r2-backups、delete-old-content、delete-offsite）"),
         None => {}
     }
     tokio::spawn(offsite_loop(ctx.clone()));
     tokio::spawn(restore_loop(ctx.clone()));
+    tokio::spawn(archive::request_loop(ctx.clone()));
+    tokio::spawn(archive::evict_loop(ctx.clone()));
+    tokio::spawn(site_loop(ctx.clone()));
 
     if !Path::new(&ctx.local).exists() {
         warn!(dir = %ctx.local.display(), "本機備份目錄不存在");

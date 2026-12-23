@@ -77,8 +77,8 @@ http://:8081 {
 
 	header {
 		Strict-Transport-Security "max-age=31536000"
-		# 圖片只連原圖（各圖床），所以 img-src 開放 https:
-		Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-src https://challenges.cloudflare.com https://www.youtube-nocookie.com; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		# 圖片只連原圖（各圖床），所以 img-src 開放 https:；blob: 給會員的備份圖用（網頁自己下載一次後顯示，見 BackupImage.tsx）
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self'; frame-src https://challenges.cloudflare.com https://www.youtube-nocookie.com https://platform.twitter.com; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 		X-Content-Type-Options nosniff
 		Referrer-Policy no-referrer
 		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
@@ -102,4 +102,53 @@ http://:8081 {
 # 所以可以信任 Cloudflare 帶來的 CF-Connecting-IP（真實用戶端 IP）。TLS 由 Cloudflare 處理。
 http://:8080 {
 	import public_site {http.request.header.CF-Connecting-IP}
+}
+
+# pintt-viewer（瀏覽 App，例如 viewer.pintt.cc）的共用設定；參數是用戶端真實 IP 的來源。
+# 靜態檔在 viewer-web；資料走同一套公開 API（public-web）。內容和公開站重複，所以一律不讓搜尋引擎收錄。
+(viewer_site) {
+	encode zstd gzip
+
+	# App 沒有會員功能：共用元件問「有沒有登入」時直接回沒有，不轉給 member-api
+	handle /api/m/* {
+		header Content-Type "application/json; charset=utf-8"
+		header Cache-Control "no-store"
+		respond `{"error":"unauthorized","message":"PinTT Viewer 沒有會員功能"}` 401
+	}
+
+	handle /api/* {
+		reverse_proxy public-web:3000 {
+			header_up X-Real-IP {args[0]}
+		}
+	}
+
+	handle {
+		reverse_proxy viewer-web:8080
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		# wasm-unsafe-eval：離線搜尋是 WebAssembly；worker-src：service worker（離線開啟）
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; frame-src https://www.youtube-nocookie.com https://platform.twitter.com; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Cross-Origin-Opener-Policy same-origin
+		X-Robots-Tag "noindex, follow"
+		-Server
+		-X-Powered-By
+	}
+}
+
+# pintt-viewer：內網入口（區網／Tailscale，自有憑證）
+:9445 {
+	tls /run/secrets/admin_tls_crt /run/secrets/admin_tls_key {
+		protocols tls1.2 tls1.3
+	}
+	import viewer_site {remote_host}
+}
+
+# pintt-viewer：Cloudflare Tunnel 入口（只在 edge 網路，信任 CF-Connecting-IP，和 :8080 相同）
+http://:8082 {
+	import viewer_site {http.request.header.CF-Connecting-IP}
 }

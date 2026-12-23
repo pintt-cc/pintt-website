@@ -5,12 +5,26 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/router";
 import Layout from "@/components/Layout";
-import { bbsFromCookie } from "@/lib/api";
+import { api, bbsFromCookie } from "@/lib/api";
 import { num } from "@/lib/format";
+import type { Board, Brief, Site } from "@/lib/types";
 
 type B = { name: string; title: string; hot: number };
+import Status from "@/components/Status";
 
-export const getServerSideProps: GetServerSideProps<{ bbs: boolean }> = async ({ req }) => ({ props: { bbs: bbsFromCookie(req) } });
+type Props = { failure?: "maintenance" | "error"; bbs: boolean; site: Site | null; boards: Board[]; ticker: Brief[] };
+
+export const getServerSideProps: GetServerSideProps<Props> = async ({ req, res }) => {
+  const bbs = bbsFromCookie(req);
+  const r = await api<{ site: Site; boards: Board[]; ticker?: Brief[] }>(req, "/api/site?ticker=1");
+  if (r.kind === "ok") {
+    return { props: { bbs, site: r.data.site, boards: r.data.boards ?? [], ticker: r.data.ticker ?? [] } };
+  }
+  const failure = r.kind === "maintenance" ? "maintenance" as const : "error" as const;
+  res.statusCode = failure === "maintenance" ? 503 : 502;
+  if (failure === "maintenance") res.setHeader("Retry-After", "600");
+  return { props: { bbs, failure, site: null, boards: [], ticker: [] } };
+};
 
 /** 熱度：依近 30 天爆文數分級（仿 PTT 人氣的顏色） */
 function heat(n: number) {
@@ -28,16 +42,26 @@ function Hl({ text, q }: { text: string; q: string }) {
   return <>{text.slice(0, i)}<mark>{text.slice(i, i + q.length)}</mark>{text.slice(i + q.length)}</>;
 }
 
-export default function Boards({ bbs }: { bbs: boolean }) {
+export default function Boards(props: Props) {
+  if (props.failure) return <Status bbs={props.bbs} kind={props.failure} />;
+  return <BoardList {...props} />;
+}
+
+function BoardList({ bbs, site, boards, ticker }: Props) {
   const router = useRouter();
-  const [all, setAll] = useState<B[] | null>(null);
+  const initial = useMemo<B[] | null>(
+    () => (boards.length > 0 ? boards.map((b) => ({ name: b.name, title: b.title, hot: 1 })) : null),
+    [boards]
+  );
+  const [all, setAll] = useState<B[] | null>(initial);
+  const [loaded, setLoaded] = useState(false);
   const [q, setQ] = useState("");
   const [err, setErr] = useState("");
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
     fetch("/api/m/boards", { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((d) => setAll(d.items))
+      .then((d) => { setAll(d.items); setLoaded(true); })
       .catch(() => setErr("看板列表暫時載入失敗，請稍後再試。"));
   }, []);
   // 「/」直接跳到搜尋框（和很多網站一樣）
@@ -63,23 +87,24 @@ export default function Boards({ bbs }: { bbs: boolean }) {
     router.push(href(b));
   };
   const Row = ({ b, i }: { b: B; i: number }) => {
-    const h = heat(b.hot);
+    const h = loaded ? heat(b.hot) : { cls: "h3", label: "HOT" };
     return (
       <Link href={href(b)} className="brow">
         <span className="bno">{i + 1}</span>
         <span className="bname"><Hl text={b.name} q={term} /></span>
         <span className="btitle"><Hl text={b.title === b.name ? "" : b.title} q={term} /></span>
-        <span className={"bheat " + h.cls} title={b.hot > 0 ? `近 30 天 ${b.hot} 篇爆文` : "近 30 天沒有爆文"}>{h.label}</span>
+        <span className={"bheat " + h.cls} title={loaded ? (b.hot > 0 ? `近 30 天 ${b.hot} 篇爆文` : "近 30 天沒有爆文") : "熱門看板"}>{h.label}</span>
       </Link>
     );
   };
   return (
-    <Layout title="所有看板 · PinTT" bbs={bbs}>
+    <Layout title="所有看板 · PinTT" bbs={bbs} site={site ?? undefined} boards={boards} ticker={ticker}
+            meta={{ path: "/boards", description: "PTT 熱門看板總覽與即時搜尋：八卦、股票、希洽、棒球、NBA 等看板近期爆文整理。" }}>
       <div className="wrap boards-page">
         <div className="boards-head">
           <div>
             <h1>所有看板</h1>
-            <p className="muted">{all ? <>共 {num(all.length)} 個看板，其中 {num(all.filter((b) => b.hot > 0).length)} 個近 30 天有爆文。</> : "載入中…"}</p>
+            <p className="muted">{loaded && all ? <>共 {num(all.length)} 個看板，其中 {num(all.filter((b) => b.hot > 0).length)} 個近 30 天有爆文。</> : "熱門看板與全站看板快速檢索"}</p>
           </div>
           <div className="boards-tools">
             <label className="bsearch">

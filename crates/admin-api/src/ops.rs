@@ -38,8 +38,14 @@ pub async fn status(State(state): State<AppState>, me: Admin) -> ApiResult<Json<
             None
         }
     };
+    let mut problems: Vec<String> = Vec::new();
+    let mut incomplete: Vec<String> = Vec::new();
     let containers = match containers {
-        Ok(Response::Containers { items }) => Some(items),
+        Ok(Response::Containers { items, required, incomplete: inc }) => {
+            problems = proto::container_problems(&items, &required);
+            incomplete = inc;
+            Some(items)
+        }
         Ok(_) => None,
         Err(e) => {
             errors.push(format!("{e:#}"));
@@ -56,7 +62,7 @@ pub async fn status(State(state): State<AppState>, me: Admin) -> ApiResult<Json<
             "detail": r.get::<Option<String>, _>("detail"), "checked_at": r.get::<DateTime<Utc>, _>("checked_at"),
         }))
         .collect();
-    Ok(Json(json!({ "host": host, "containers": containers, "alerts": alerts, "errors": errors, "generated_at": Utc::now() })))
+    Ok(Json(json!({ "host": host, "containers": containers, "problems": problems, "incomplete": incomplete, "alerts": alerts, "errors": errors, "generated_at": Utc::now() })))
 }
 
 #[derive(Deserialize)]
@@ -71,21 +77,94 @@ pub async fn restart(State(state): State<AppState>, me: Admin, Json(req): Json<S
     if !req.service.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || req.service.len() > 32 {
         return Err(ApiError::BadRequest("服務名稱錯誤"));
     }
-    // 先記錄再重啟（重啟的可能就是 admin-api 自己）
+    // 先只記「有人要求重啟」：這時還不知道結果，不能先發「已重啟」的通知。
+    // 例外是重啟 admin-api 自己——代理一動手這個程序就沒了，回不來寫結果，所以先留一則「結果待確認」。
+    let notify = state.live.get().bool("notify.event.service_restart");
     let mut tx = state.pool.begin().await?;
-    audit::log(&mut *tx, &me.actor(), "service_restart", Some("service"), Some(req.service.clone()), json!({})).await?;
-    if state.live.get().bool("notify.event.service_restart") {
-        enqueue(&mut *tx, "event", "event.service_restart", &format!("🔄 重啟 {}", req.service),
-            &format!("{} 從後台重啟了 {}", me.username, req.service), 3, &["arrows_counterclockwise"]).await?;
+    audit::log(&mut *tx, &me.actor(), "service_restart_requested", Some("service"), Some(req.service.clone()), json!({})).await?;
+    if notify && req.service == "admin-api" {
+        let r = restart_report(&req.service, &me.username, &RestartOutcome::Unconfirmed("重啟的是後台自己，無法回報結果".into()));
+        enqueue(&mut *tx, "event", "event.service_restart", &r.title, &r.message, r.priority, r.tags).await?;
     }
     tx.commit().await?;
-    match call(&state, Request::Restart { service: req.service.clone() }, 60).await {
-        Ok(_) => Ok(Json(json!({ "ok": true }))),
+    let outcome = restart_outcome(&call(&state, Request::Restart { service: req.service.clone() }, 60).await);
+    let r = restart_report(&req.service, &me.username, &outcome);
+    let mut tx = state.pool.begin().await?;
+    audit::log(&mut *tx, &me.actor(), r.audit, Some("service"), Some(req.service.clone()), r.detail.clone()).await?;
+    if notify {
+        enqueue(&mut *tx, "event", "event.service_restart", &r.title, &r.message, r.priority, r.tags).await?;
+    }
+    tx.commit().await?;
+    match outcome {
+        RestartOutcome::Done => Ok(Json(json!({ "ok": true }))),
+        RestartOutcome::Failed(e) => Err(ApiError::BadRequestOwned(e)),
+        RestartOutcome::Unconfirmed(e) => Err(ApiError::BadRequestOwned(format!("無法確認是否已重啟（{e}），請看服務狀態"))),
+    }
+}
+
+/// 重啟要求的結果
+#[derive(Debug, PartialEq)]
+enum RestartOutcome {
+    /// 代理回報已重啟
+    Done,
+    /// 代理明確拒絕或執行失敗（不在清單、冷卻中、找不到服務、Docker 回錯誤）
+    Failed(String),
+    /// 不知道有沒有重啟：連不到代理、等不到回應、Docker 逾時
+    Unconfirmed(String),
+}
+
+fn restart_outcome(r: &anyhow::Result<Response>) -> RestartOutcome {
+    match r {
+        Ok(Response::Restarted { .. }) => RestartOutcome::Done,
+        Ok(_) => RestartOutcome::Unconfirmed("維運代理的回應不是重啟結果".into()),
         Err(e) => {
-            audit::log(&state.pool, &me.actor(), "service_restart_failed", Some("service"), Some(req.service),
-                json!({ "error": format!("{e:#}") })).await?;
-            Err(ApiError::BadRequestOwned(format!("{e:#}")))
+            let msg = format!("{e:#}");
+            // 代理有回、而且不是逾時：確定沒有重啟成功。其他（連不到、等不到、Docker 逾時）都可能已經動手了
+            if e.downcast_ref::<client::Refused>().is_some() && !msg.contains("逾時") {
+                RestartOutcome::Failed(msg)
+            } else {
+                RestartOutcome::Unconfirmed(msg)
+            }
         }
+    }
+}
+
+struct RestartReport {
+    audit: &'static str,
+    detail: Value,
+    title: String,
+    message: String,
+    priority: i16,
+    tags: &'static [&'static str],
+}
+
+/// 依結果決定稽核紀錄與通知的內容：只有代理回報成功才說「已重啟」
+fn restart_report(service: &str, user: &str, outcome: &RestartOutcome) -> RestartReport {
+    match outcome {
+        RestartOutcome::Done => RestartReport {
+            audit: "service_restart",
+            detail: json!({}),
+            title: format!("🔄 已重啟 {service}"),
+            message: format!("{user} 從後台重啟了 {service}"),
+            priority: 3,
+            tags: &["arrows_counterclockwise"],
+        },
+        RestartOutcome::Failed(e) => RestartReport {
+            audit: "service_restart_failed",
+            detail: json!({ "error": e }),
+            title: format!("❌ 重啟 {service} 失敗"),
+            message: format!("{user} 從後台要求重啟 {service}，沒有成功：{e}"),
+            priority: 4,
+            tags: &["x"],
+        },
+        RestartOutcome::Unconfirmed(e) => RestartReport {
+            audit: "service_restart_unconfirmed",
+            detail: json!({ "error": e }),
+            title: format!("❓ 重啟 {service}：結果待確認"),
+            message: format!("{user} 從後台要求重啟 {service}，無法確認是否完成（{e}），請到後台看服務狀態"),
+            priority: 4,
+            tags: &["question"],
+        },
     }
 }
 
@@ -154,7 +233,7 @@ pub async fn test_notification(State(state): State<AppState>, me: Admin) -> ApiR
 
 /// 後台可以設定的第三方憑證（只能寫、不能讀回）
 const SECRET_KEYS: &[&str] =
-    &[NTFY_TOKEN_KEY, "r2.access_key_id", "r2.secret_access_key", "resend.api_key", "turnstile.secret_key", "offsite.username", "offsite.password", "mail.password"];
+    &[NTFY_TOKEN_KEY, "r2.access_key_id", "r2.secret_access_key", "resend.api_key", "turnstile.secret_key", "offsite.username", "offsite.password", "mail.password", "anthropic.api_key"];
 
 #[derive(Deserialize)]
 pub struct TokenReq {
@@ -219,6 +298,7 @@ fn r2_key_format(key: &str, t: &str) -> ApiResult<()> {
         } else {
             "Secret Access Key 應為 64 碼英數字；請確認不是貼到 Token value"
         })),
+        "anthropic.api_key" if !t.starts_with("sk-ant-") => Err(ApiError::BadRequest("Anthropic API Key 應以 sk-ant- 開頭")),
         _ => Ok(()),
     }
 }
@@ -289,7 +369,32 @@ pub async fn storage(State(state): State<AppState>, me: Admin) -> ApiResult<Json
         "offsite_folder": s.text("offsite.folder"), "offsite_images": s.bool("offsite.images"),
         "offsite_keep": s.int("offsite.keep"), "local_keep_days": s.int("imager.local_keep_days"),
     });
+    // 舊文冷儲存
+    let a = sqlx::query(
+        r"SELECT (SELECT count(*) FROM ops.archive_packs) AS packs,
+                 (SELECT coalesce(sum(bytes), 0)::bigint FROM ops.archive_packs) AS bytes,
+                 (SELECT coalesce(sum(records), 0)::bigint FROM ops.archive_packs) AS records,
+                 (SELECT count(DISTINCT board) FROM ops.archive_months) AS boards,
+                 (SELECT count(*) FROM ops.archive_requests WHERE done_at IS NULL) AS waiting,
+                 (SELECT count(*) FROM ops.archive_cache) AS cached,
+                 (SELECT coalesce(sum(bytes), 0)::bigint FROM ops.archive_cache) AS cache_bytes,
+                 (SELECT count(*) FROM ops.archive_gone WHERE done_at IS NULL) AS gone_pending,
+                 (SELECT count(*) FROM ops.archive_gone WHERE done_at IS NOT NULL) AS gone_done,
+                 (SELECT detail FROM ops.status WHERE component = 'archive') AS detail,
+                 (SELECT ok FROM ops.status WHERE component = 'archive') AS ok",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    let archive = json!({
+        "enabled": s.bool("archive.enabled"), "keep_days": s.int("archive.keep_days"),
+        "packs": a.get::<i64, _>("packs"), "bytes": a.get::<i64, _>("bytes"), "records": a.get::<i64, _>("records"),
+        "boards": a.get::<i64, _>("boards"), "waiting": a.get::<i64, _>("waiting"), "cached": a.get::<i64, _>("cached"),
+        "cache_bytes": a.get::<i64, _>("cache_bytes"), "gone_pending": a.get::<i64, _>("gone_pending"),
+        "gone_done": a.get::<i64, _>("gone_done"), "ok": a.get::<Option<bool>, _>("ok"),
+        "detail": a.get::<Option<Value>, _>("detail"),
+    });
     Ok(Json(json!({
+        "archive": archive,
         "by_storage": by, "secrets": secrets, "r2": r2, "backup": backup, "backups": backups,
         "offsite": offsite, "offsite_images": { "count": off_n, "bytes": off_b, "packed": packed_n },
         "packs": { "count": packs_n, "bytes": packs_b },
@@ -316,7 +421,7 @@ pub async fn r2_test(State(state): State<AppState>, me: Admin) -> ApiResult<Json
     Ok(Json(json!({ "ok": true })))
 }
 
-/// 要求測試異地備份（WebDAV）連線（備份服務 30 秒內執行）
+/// 要求測試冷儲存（WebDAV）連線（備份服務 30 秒內執行）
 pub async fn offsite_test(State(state): State<AppState>, me: Admin) -> ApiResult<Json<Value>> {
     me.require(Role::Reviewer)?;
     sqlx::query("UPDATE ops.status SET requested_at = now() WHERE component = 'offsite'").execute(&state.pool).await?;
@@ -331,4 +436,136 @@ pub async fn backup_now(State(state): State<AppState>, me: Admin) -> ApiResult<J
     audit::log(&mut *tx, &me.actor(), "backup_requested", Some("backup"), None, json!({})).await?;
     tx.commit().await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct ArchivePurgeReq {
+    /// 文章網址（PTT 或 PinTT）
+    url: String,
+    note: Option<String>,
+}
+
+/// 從冷儲存刪除一篇舊文：立刻不再提供，備份服務會重寫所在的包真正刪掉（隱私權政策：14 天內）
+pub async fn archive_purge(State(state): State<AppState>, me: Admin, Json(req): Json<ArchivePurgeReq>) -> ApiResult<Json<Value>> {
+    me.require(Role::Super)?;
+    me.require_reauth()?;
+    if req.note.as_deref().is_some_and(|n| n.chars().count() > 200) {
+        return Err(ApiError::BadRequest("備註太長"));
+    }
+    let (board, pid) = parse_article_url(&req.url).ok_or(ApiError::BadRequest("文章網址格式不正確"))?;
+    let board: String = sqlx::query_scalar("SELECT board FROM ops.archive_months WHERE lower(board) = lower($1) LIMIT 1")
+        .bind(&board)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or(ApiError::BadRequest("冷儲存裡沒有這個看板的舊文"))?;
+    let article_id: Option<i64> = sqlx::query_scalar(
+        "SELECT (data->>'id')::bigint FROM ops.archive_cache WHERE kind = 'article' AND board = $1 AND key = $2",
+    )
+    .bind(&board)
+    .bind(&pid)
+    .fetch_optional(&state.pool)
+    .await?;
+    let mut tx = state.pool.begin().await?;
+    let n = sqlx::query(
+        "INSERT INTO ops.archive_gone (board, ptt_id, article_id, requested_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    )
+    .bind(&board)
+    .bind(&pid)
+    .bind(article_id)
+    .bind(me.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(ApiError::Conflict("這篇已經在刪除清單裡"));
+    }
+    sqlx::query("DELETE FROM ops.archive_cache WHERE kind = 'article' AND board = $1 AND key = $2")
+        .bind(&board)
+        .bind(&pid)
+        .execute(&mut *tx)
+        .await?;
+    crate::audit::log(&mut *tx, &me.actor(), "archive_purge", Some("article"), Some(format!("{board}/{pid}")),
+        json!({ "note": req.note, "article_id": article_id })).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "ok": true, "board": board, "ptt_id": pid })))
+}
+
+/// 文章網址 → （看板, 文章代碼）（PTT 或 PinTT 的網址都可以）
+fn parse_article_url(url: &str) -> Option<(String, String)> {
+    let path = url.trim().split(['?', '#']).next()?;
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let i = segs.iter().position(|s| *s == "bbs" || *s == "a")?;
+    let board = *segs.get(i + 1)?;
+    let pid = segs.get(i + 2)?.trim_end_matches(".html");
+    let board_ok = (1..=20).contains(&board.len()) && board.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let p: Vec<&str> = pid.split('.').collect();
+    let pid_ok = p.len() == 4 && p[0] == "M" && !p[1].is_empty() && p[1].len() <= 12 && p[1].bytes().all(|b| b.is_ascii_digit())
+        && p[2] == "A" && p[3].len() == 3 && p[3].bytes().all(|b| b.is_ascii_hexdigit());
+    (board_ok && pid_ok).then(|| (board.to_string(), pid.to_string()))
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// 假的維運代理：收到請求後回 reply；None = 一直不回（逾時）
+    fn fake_agent(tag: &str, reply: Option<&'static str>) -> String {
+        let path = std::env::temp_dir().join(format!("pintt-fake-agent-{}-{tag}.sock", std::process::id())).to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let mut line = String::new();
+                    let _ = BufReader::new(rd).read_line(&mut line).await;
+                    match reply {
+                        Some(r) => {
+                            let _ = wr.write_all(format!("{r}\n").as_bytes()).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        path
+    }
+
+    async fn ask(socket: &str) -> RestartOutcome {
+        restart_outcome(&client::call(socket, &Request::Restart { service: "crawler".into() }, Duration::from_millis(300)).await)
+    }
+
+    /// P2-22：代理拒絕、逾時、成功三種結果，失敗與不明都不能報成「已重啟」
+    #[tokio::test]
+    async fn restart_result_is_reported_as_it_happened() {
+        // 成功
+        let ok = ask(&fake_agent("ok", Some(r#"{"result":"restarted","service":"crawler"}"#))).await;
+        assert_eq!(ok, RestartOutcome::Done);
+        let r = restart_report("crawler", "amy", &ok);
+        assert_eq!((r.audit, r.title.as_str()), ("service_restart", "🔄 已重啟 crawler"));
+
+        // 代理拒絕（冷卻中）
+        let refused = ask(&fake_agent("refused", Some(r#"{"result":"error","message":"crawler 剛重啟過，請稍候再試"}"#))).await;
+        assert_eq!(refused, RestartOutcome::Failed("crawler 剛重啟過，請稍候再試".into()));
+        let r = restart_report("crawler", "amy", &refused);
+        assert_eq!(r.audit, "service_restart_failed");
+        assert!(r.title.contains("失敗") && !r.title.contains("已重啟") && r.message.contains("沒有成功"));
+
+        // 代理一直不回（逾時）：不知道做了沒
+        let timeout = ask(&fake_agent("timeout", None)).await;
+        assert_eq!(timeout, RestartOutcome::Unconfirmed("維運代理逾時".into()));
+        let r = restart_report("crawler", "amy", &timeout);
+        assert_eq!(r.audit, "service_restart_unconfirmed");
+        assert!(r.title.contains("待確認") && !r.title.contains("已重啟"));
+
+        // 連不到代理、代理回報 Docker 逾時：也是不明
+        assert!(matches!(ask("/nonexistent/agent.sock").await, RestartOutcome::Unconfirmed(_)));
+        let docker_slow = ask(&fake_agent("docker", Some(r#"{"result":"error","message":"Docker 逾時"}"#))).await;
+        assert_eq!(docker_slow, RestartOutcome::Unconfirmed("Docker 逾時".into()));
+        // 代理回了不相干的東西
+        let odd = ask(&fake_agent("odd", Some(r#"{"result":"logs","service":"crawler","text":""}"#))).await;
+        assert!(matches!(odd, RestartOutcome::Unconfirmed(_)));
+    }
 }

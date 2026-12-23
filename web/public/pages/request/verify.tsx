@@ -13,7 +13,7 @@ const DONE: Record<string, string> = {
 export default function RequestVerify() {
   const router = useRouter();
   const [state, setState] = useState<"wait" | "ok" | "fail">("wait");
-  const [res, setRes] = useState<{ id: number; kind: string } | null>(null);
+  const [res, setRes] = useState<{ id: number; kind: string; already_verified?: boolean; active?: boolean } | null>(null);
   const [msg, setMsg] = useState("");
   const sent = useRef(false);
   useEffect(() => {
@@ -27,9 +27,9 @@ export default function RequestVerify() {
     <Simple title="確認申請">
       {state === "wait" && <p>確認中…</p>}
       {state === "ok" && res && (<>
-        <h1>申請 #{res.id} 已生效</h1>
-        <p>{DONE[res.kind] ?? "已處理。"}</p>
-        <p className="muted">網頁快取可能需要幾分鐘才會更新。我們之後會再確認這件申請。</p>
+        <h1>申請 #{res.id} {res.already_verified ? "已確認" : "已生效"}</h1>
+        <p>{res.active === false ? "此申請已完成確認，目前未生效。" : DONE[res.kind] ?? "已處理。"}</p>
+        {res.active !== false && <p className="muted">網頁快取可能需要幾分鐘才會更新。</p>}
         <Link href="/" className="btn">回首頁</Link>
       </>)}
       {state === "fail" && (<>

@@ -6,7 +6,7 @@
 | [architecture.md](architecture.md) | 開發者 | 服務與網路、資料庫與權限、加密、設定、通知、爬蟲／圖片／會員／信箱／備份的運作方式 |
 | [development.md](development.md) | 開發者 | 開發原則、常見修改的步驟、建置與測試、踩過的坑、發布公開版本 |
 | [deploy.md](deploy.md) | 架站的人 | 單機與建置機＋正式機部署、Cloudflare Tunnel、搬家、備份還原、代抓服務 |
-| [operations.md](operations.md) | 維運的人 | 日常操作、部署更新、對外設定、客服信箱、異地備份、出問題時怎麼查 |
+| [operations.md](operations.md) | 維運的人 | 日常操作、部署更新、對外設定、客服信箱、冷儲存、出問題時怎麼查 |
 | [../SECURITY.md](../SECURITY.md) | 回報漏洞的人 | 回報方式 |
 
 程式細節以各原始碼檔案開頭的 `//!` 註解為準；文件與程式不一致時以程式為準，並請順手修正文件。

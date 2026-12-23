@@ -212,8 +212,16 @@ pub async fn submit(State(state): State<AppState>, ClientIp(ip): ClientIp, Json(
             .bind(&board)
             .bind(&pid)
             .fetch_optional(&state.pool)
-            .await?
-            .ok_or(ApiError::BadRequest("PinTT 沒有收錄這篇文章，不需要申請"))?;
+            .await?;
+        let Some(row) = row else {
+            // 可能是已搬到冷儲存的舊文：先排入取回，取回後 find_article 就找得到
+            if let Some(cb) = crate::reading::cold_board(&state, &board).await? {
+                if let Ok(_) = crate::reading::cold_request(&state, "article", &cb, &pid).await? {
+                    return Err(ApiError::BadRequest("這篇是舊文，正在從冷儲存取回，請約一分鐘後再送出申請"));
+                }
+            }
+            return Err(ApiError::BadRequest("PinTT 沒有收錄這篇文章，不需要申請"));
+        };
         article = Some((row.get("article_id"), format!("{}/{}", row.get::<String, _>("board"), row.get::<String, _>("ptt_id"))));
     }
 
@@ -340,6 +348,7 @@ pub async fn verify(State(state): State<AppState>, Json(req): Json<VerifyReq>) -
         return Err(ApiError::BadRequest("連結無效"));
     }
     let mut tx = state.pool.begin().await?;
+    sqlx::query("SELECT requests.lock_effects()").execute(&mut *tx).await?;
     let row = sqlx::query(
         r"WITH t AS (UPDATE requests.email_tokens SET used_at = now()
                       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() RETURNING case_id)
@@ -349,8 +358,22 @@ pub async fn verify(State(state): State<AppState>, Json(req): Json<VerifyReq>) -
     )
     .bind(token_hash(&req.token))
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::BadRequest("連結無效、已使用過或已過期"))?;
+    .await?;
+    let Some(row) = row else {
+        let previous = sqlx::query(
+            r"SELECT c.id, c.kind, c.status
+                FROM requests.email_tokens t JOIN requests.cases c ON c.id = t.case_id
+               WHERE t.token_hash = $1 AND t.used_at IS NOT NULL AND c.email_verified_at IS NOT NULL",
+        ).bind(token_hash(&req.token)).fetch_optional(&mut *tx).await?;
+        if let Some(previous) = previous {
+            return Ok(Json(json!({
+                "ok": true, "already_verified": true,
+                "id": previous.get::<i64,_>("id"), "kind": previous.get::<String,_>("kind"),
+                "active": matches!(previous.get::<String,_>("status").as_str(), "applied" | "approved"),
+            })));
+        }
+        return Err(ApiError::BadRequest("連結無效或已過期"));
+    };
     let id: i64 = row.get("id");
     let kind: String = row.get("kind");
     let target: Option<String> = row.get("target");
@@ -397,7 +420,7 @@ async fn background_once(state: &AppState) -> anyhow::Result<()> {
     .await?;
 
     let rows = sqlx::query(
-        "SELECT id, kind, target, email_enc FROM requests.cases WHERE notify_pending AND notified_at IS NULL ORDER BY id LIMIT 20",
+        "SELECT id, kind, target, email_enc, notify_attempts FROM requests.cases WHERE notify_pending AND notified_at IS NULL AND notify_after <= now() ORDER BY notify_after, id LIMIT 20",
     )
     .fetch_all(&state.pool)
     .await?;
@@ -407,21 +430,31 @@ async fn background_once(state: &AppState) -> anyhow::Result<()> {
         let target: Option<String> = r.get("target");
         let enc: Option<Vec<u8>> = r.get("email_enc");
         let email = enc.and_then(|e| state.request_cipher.open_aad(&e, &email_aad(id)).ok()).and_then(|b| String::from_utf8(b).ok());
-        if let Some(to) = email {
+        let sent = if let Some(to) = email {
             let text = format!(
                 "你好：\n\n你在 PinTT 提出的申請 #{id}（{}：{}）已審核通過，並已生效。\n\n謝謝你的來信。\n",
-                kind_label(&kind),
-                target.as_deref().unwrap_or_default()
+                kind_label(&kind), target.as_deref().unwrap_or_default(),
             );
-            if let Err(e) = external::send_mail(state, "request_notify", &to, &format!("PinTT：你的申請 #{id} 已審核通過"), &text).await {
-                tracing::warn!(error = %e, id, "寄審核通知失敗，稍後重試");
-                continue;
+            external::send_mail(state, "request_notify", &to, &format!("PinTT：你的申請 #{id} 已審核通過"), &text).await.is_ok()
+        } else { false };
+        if sent {
+            sqlx::query("UPDATE requests.cases SET notify_pending = false, notified_at = now(), email_enc = NULL WHERE id = $1")
+                .bind(id).execute(&state.pool).await?;
+        } else {
+            let attempts = r.get::<i32, _>("notify_attempts") + 1;
+            let stop = attempts >= 5;
+            sqlx::query(
+                r"UPDATE requests.cases SET notify_attempts = $2, notify_pending = NOT $3,
+                          email_enc = CASE WHEN $3 THEN NULL ELSE email_enc END,
+                          notify_after = now() + make_interval(mins => $4)
+                   WHERE id = $1 AND notify_pending",
+            ).bind(id).bind(attempts).bind(stop)
+                .bind([15, 60, 180, 360][(attempts - 1).clamp(0, 3) as usize]).execute(&state.pool).await?;
+            if stop {
+                enqueue(&state.pool, "alert", "request.notify_failed", "申請通知寄送失敗",
+                    &format!("案件 #{id} 的通知已停止重試，已清除通知地址。"), 4, &["mailbox"]).await?;
             }
         }
-        sqlx::query("UPDATE requests.cases SET notify_pending = false, notified_at = now(), email_enc = NULL WHERE id = $1")
-            .bind(id)
-            .execute(&state.pool)
-            .await?;
     }
     Ok(())
 }

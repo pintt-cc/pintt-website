@@ -88,7 +88,12 @@ fn cookie_token(state: &AppState, headers: &HeaderMap) -> Option<String> {
 fn set_cookie(state: &AppState, token: Option<&str>) -> HeaderValue {
     let secure = if state.cfg.cookie_secure { "; Secure" } else { "" };
     let v = match token {
-        Some(t) => format!("{}={t}; Path=/; HttpOnly; SameSite=Strict{secure}", state.cfg.cookie_name),
+        // cookie 保留到「登入最長時間」，關掉瀏覽器不會登出（伺服器端仍會檢查閒置與最長時間）
+        Some(t) => format!(
+            "{}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
+            state.cfg.cookie_name,
+            state.live.get().int("auth.session_absolute_hours") * 3600
+        ),
         None => format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}", state.cfg.cookie_name),
     };
     HeaderValue::from_str(&v).expect("cookie 只含 ASCII")
@@ -355,7 +360,7 @@ pub async fn login(
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<Response> {
-    let ipkey = ip.map(|i| i.to_string()).unwrap_or_default();
+    let ipkey = ip.map(crate::limiter::ip_key).unwrap_or_default();
     if !state.limiter.check(&format!("login:{ipkey}"), 10, std::time::Duration::from_secs(60))
         || !state.limiter.check("login:*", 60, std::time::Duration::from_secs(60))
     {
