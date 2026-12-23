@@ -109,7 +109,14 @@ http://:8080 {
 (viewer_site) {
 	encode zstd gzip
 
-	# App 沒有會員功能：共用元件問「有沒有登入」時直接回沒有，不轉給 member-api
+	# 全站看板清單（「所有看板」頁用）：不用登入的公開資料，照常轉給 member-api
+	handle /api/m/boards {
+		reverse_proxy member-api:8083 {
+			header_up X-Real-IP {args[0]}
+		}
+	}
+
+	# App 沒有會員功能：其餘會員 API（有沒有登入、收藏…）直接回沒有，不轉給 member-api
 	handle /api/m/* {
 		header Content-Type "application/json; charset=utf-8"
 		header Cache-Control "no-store"

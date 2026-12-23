@@ -15,7 +15,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const r = await api<ArticleData>(req, `/api/a/${encodeURIComponent(board)}/${encodeURIComponent(pid)}${peek ? "?peek=1" : ""}`);
   if (r.kind !== "ok") return fail(res, r);
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const { site, boards, ticker, headlines, rising, same_topic, ...d } = r.data;
+  const { site, boards, ticker, ...d } = r.data;
   res.setHeader("Cache-Control", "private, no-store");
   res.status(200).json(d);
 }

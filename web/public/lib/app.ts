@@ -18,6 +18,8 @@ export function appItem(it: Item) {
     up: it.up,
     down: it.down,
     arrow: it.arrow,
+    // 即時熱門：最近一小時推文增加多少（只有 sort=trend 有）
+    gain: it.gain ?? null,
     deleted: it.deleted_on_ptt,
     image_count: it.image_count,
     // 卡片縮圖：本站做的小張 WebP；沒有的話用連結預覽的縮圖

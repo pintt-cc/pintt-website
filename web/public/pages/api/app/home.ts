@@ -1,5 +1,6 @@
 // App 用：封面故事／熱門文章（精簡版的 /api/home）
-//   GET /api/app/home?range=today|week|month&sort=hot|new&page=1&board=Gossiping
+//   GET /api/app/home?range=today|week|month&sort=hot|new|trend&page=1&board=Gossiping
+//   sort=trend（即時熱門）：最近一小時推文增加最多的在前，還沒爆的也列；固定看最近一天
 import type { NextApiRequest, NextApiResponse } from "next";
 import { pageParam } from "@/lib/format";
 import { api } from "@/lib/api";
@@ -8,9 +9,11 @@ import type { Home } from "@/lib/types";
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   const range = ["today", "week", "month"].includes(one(req.query.range) ?? "") ? one(req.query.range)! : "today";
-  const sort = one(req.query.sort) === "new" ? "new" : "hot";
+  const s = one(req.query.sort);
+  const sort = s === "new" ? "new" : s === "trend" ? "trend" : "hot";
   const page = pageParam(req.query.page, 500);
-  const qs = new URLSearchParams({ range, sort, page: String(page) });
+  const qs = new URLSearchParams({ range: sort === "trend" ? "today" : range, sort, page: String(page) });
+  if (sort === "trend") qs.set("all", "1");
   const board = one(req.query.board) ?? "";
   if (board) {
     if (!validBoard(board)) return res.status(400).json({ error: "bad_board" });

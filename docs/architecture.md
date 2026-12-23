@@ -211,4 +211,14 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 - **預先載入不算瀏覽**：App 會在讀者點之前先把文章拿回去（`?peek=1`），public-api 這時不寫 `ops.pageviews`；讀者真的打開時 App 會再要一次。
 - **讀者裝置上的資料**：App 把看過的文章存在讀者的瀏覽器（IndexedDB），最多 300 篇、3 天沒向伺服器確認就刪；伺服器回 404／410 時立刻刪。
   所以下架、遮蔽後，讀者裝置上的舊內容最晚 3 天內消失（有連線時，下次打開那一篇就會消失）。改這個行為要同時改關於頁的隱私權政策。
+- **頁面只有一份**：App 直接執行網站的頁面元件（`web/public/pages/` 的 default export），不另外寫一份。
+  - `views/routes.ts` 是「網址 → 頁面」的對照表，App 與下面的 API 共用。新增頁面時在表裡加一行，App 就有；
+    不在表裡的頁面（會員、申請刪除）App 會開一般網頁版。
+  - `/api/viewer/page?path=…` 回傳那一頁 `getServerSideProps` 的結果（狀態碼相同；轉址回 `{ redirect }`）。
+  - App 建置前用它的 `scripts/sync-shared.sh` 把 `pages/`、`views/`、`components/`、`lib/`、`styles/` 複製過去，
+    並把 `components/Layout.tsx`（網站版面）與 `lib/api.ts`（伺服器端取資料）換成自己的版本。
+  - 所以寫頁面時：畫面不要直接依賴 `Layout` 以外的網站外框；可以用 `next/link`、`next/router`（`pathname`、`asPath`、`query`、`push`），
+    不要在元件裡用 `next/head`、`next/image`、`next/dynamic`（要用就放進 `Layout`）。
+  - 文章頁例外：畫面在 `views/ArticleView.tsx`（主欄、側欄分開），App 用自己的文章 API（預先載入、離線、推文分段畫）。
+  - 熱門列表（`/`、`/b/{board}`）App 用自己的精簡列表（`/api/app/home`），其餘列表都是網站的頁面。
 - 映像檔 `pintt-viewer-web:dev` 不在這裡建置；沒有它時其他服務照常，viewer 網域回 502。
