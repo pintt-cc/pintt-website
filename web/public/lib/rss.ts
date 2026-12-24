@@ -1,5 +1,6 @@
 // RSS 2.0：/rss.xml（全站）、/b/<看板>/rss.xml、/topic/<話題>/rss.xml。
-// 內容是最新的 30 篇「有收錄價值」的公開文章（爆文或有鄉民摘要的），每篇只給標題、連結、時間、看板與一小段摘要，不給全文。
+// 全站：上過首頁「即時熱門」的文章，剛上榜的在前（時間是第一次上榜的時間），不論是不是爆文。
+// 看板、話題：最新的 30 篇「有收錄價值」的公開文章（爆文或有鄉民摘要的）。每篇只給標題、連結、時間、看板與一小段摘要，不給全文。
 import type { GetServerSideProps } from "next";
 import { api } from "@/lib/api";
 import { articleHref, snippet, titleOf } from "@/lib/format";
@@ -8,7 +9,7 @@ import type { Site } from "@/lib/types";
 
 type Feed = {
   site: Site; board: string | null; board_title: string | null; topic: string | null;
-  items: { board: string; board_title: string; ptt_id: string; title: string | null; posted_ts: string; hot: boolean; net: number; summary: string | null; head: string | null }[];
+  items: { board: string; board_title: string; ptt_id: string; title: string | null; posted_ts: string; seen_at?: string | null; hot: boolean; net: number; summary: string | null; head: string | null }[];
 };
 
 // XML 1.0 不能有的控制字元拿掉（PTT 內文偶爾有），再跳脫
@@ -17,7 +18,7 @@ const x = (s: string) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f￾�
 export function rssXml(d: Feed, base: string, self: string): string {
   const page = d.board ? `/b/${d.board}` : d.topic ? topicHref(d.topic) : "/";
   const title = d.board ? `PinTT ${d.board_title ?? d.board}板熱門文章` : d.topic ? `PinTT「${d.topic}」相關文章` : "PinTT：PTT 熱門文章";
-  const desc = d.board ? `PTT ${d.board_title ?? d.board}板（${d.board}）最新的熱門文章。與 PTT 官方無關。` : d.topic ? `PTT 上和「${d.topic}」有關的最新熱門文章。與 PTT 官方無關。` : "PTT 最新的熱門文章與鄉民推文重點。與 PTT 官方無關。";
+  const desc = d.board ? `PTT ${d.board_title ?? d.board}板（${d.board}）最新的熱門文章。與 PTT 官方無關。` : d.topic ? `PTT 上和「${d.topic}」有關的最新熱門文章。與 PTT 官方無關。` : "剛登上 PinTT 首頁即時熱門的 PTT 文章與鄉民推文重點。與 PTT 官方無關。";
   const items = d.items.map((a) => {
     const link = base + articleHref(a.board, a.ptt_id);
     const text = (a.summary ?? "").trim() || snippet(a.head, 160);
@@ -26,7 +27,7 @@ export function rssXml(d: Feed, base: string, self: string): string {
       `<title>${x(titleOf(a.title))}</title>`,
       `<link>${x(link)}</link>`,
       `<guid isPermaLink="true">${x(link)}</guid>`,
-      `<pubDate>${new Date(a.posted_ts).toUTCString()}</pubDate>`,
+      `<pubDate>${new Date(a.seen_at ?? a.posted_ts).toUTCString()}</pubDate>`,
       `<category>${x(a.board_title || a.board)}</category>`,
       `<description>${x(`${text}${text ? "｜" : ""}${a.board_title || a.board}板${a.hot ? "爆文" : ""}・淨推 ${a.net}`)}</description>`,
       "</item>",
@@ -40,7 +41,7 @@ export function rssXml(d: Feed, base: string, self: string): string {
     `<description>${x(desc)}</description>`,
     `<language>zh-TW</language>`,
     `<atom:link href="${x(base + self)}" rel="self" type="application/rss+xml"/>`,
-    d.items[0] ? `<lastBuildDate>${new Date(d.items[0].posted_ts).toUTCString()}</lastBuildDate>` : "",
+    d.items[0] ? `<lastBuildDate>${new Date(d.items[0].seen_at ?? d.items[0].posted_ts).toUTCString()}</lastBuildDate>` : "",
     `<ttl>10</ttl>`,
     ...items,
     `</channel></rss>`,

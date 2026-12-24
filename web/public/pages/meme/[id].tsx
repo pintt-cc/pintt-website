@@ -9,6 +9,7 @@ import { fullSources, memeAlt, memeLb, MemeReport, MemeTile, memeTitle, MemeUses
 import Status from "@/components/Status";
 import { api, bbsFromCookie } from "@/lib/api";
 import { directImage, fmtShort, hostOf, imgReferrer, memeHref, num } from "@/lib/format";
+import { idOf, legacyNumber } from "@/lib/slug";
 import type { MemePage } from "@/lib/types";
 
 type Props = { ok: true; bbs: boolean; data: MemePage } | { ok: false; bbs: boolean; kind: "maintenance" | "error" | "notfound" };
@@ -16,7 +17,12 @@ type Props = { ok: true; bbs: boolean; data: MemePage } | { ok: false; bbs: bool
 export const getServerSideProps: GetServerSideProps<Props> = async ({ req, res, params }) => {
   const bbs = bbsFromCookie(req);
   const id = String(params?.id ?? "");
-  const r = /^[1-9]\d{0,8}$/.test(id) ? await api<MemePage | { moved: number }>(req, `/api/meme/${id}`) : { kind: "notfound" as const };
+  // 舊網址是流水號：永久轉到代號的網址（搜尋引擎收錄的舊網址才不會斷）
+  const old = legacyNumber(id);
+  if (old !== null) return { redirect: { destination: memeHref(old), permanent: true } };
+  // 梗圖的編號是 32 位元整數：代號換出來超過的一定不存在
+  const n = idOf("meme", id);
+  const r = n !== null && n <= 0x7fffffff ? await api<MemePage | { moved: number }>(req, `/api/meme/${n}`) : { kind: "notfound" as const };
   if (r.kind === "ok") {
     // 和另一張併成同一組：舊網址永久轉過去
     if ("moved" in r.data) return { redirect: { destination: memeHref(r.data.moved), permanent: true } };

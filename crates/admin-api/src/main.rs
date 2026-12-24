@@ -19,6 +19,7 @@ mod seo_topics;
 mod ops;
 mod password;
 mod settings_api;
+mod social;
 mod stats;
 mod totp;
 
@@ -175,6 +176,11 @@ fn router(state: AppState) -> Router {
         .route("/memes", get(memes::list))
         .route("/memes/{id}/decide", post(memes::decide))
         .route("/memes/{id}/thumb", get(memes::thumb))
+        .route("/social", get(social::list))
+        .route("/social/generate", post(social::generate))
+        .route("/social/items/{id}", post(social::act))
+        .route("/feed", get(social::feed))
+        .route("/feed/test", post(social::feed_test))
         .route("/seo/overview", get(seo_topics::overview))
         .route("/seo/batches/{id}/abandon", post(seo_topics::abandon_batch))
         .route("/seo/topics", get(seo_topics::list))

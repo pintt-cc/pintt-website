@@ -210,6 +210,43 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 - 同一封信以 Message-ID 雜湊去重；從垃圾信匣移回收件匣只改資料夾。各資料夾的收信進度在 `mail.cursors`。
 - 收件匣新信發一般通知，垃圾信匣新信發低優先度通知（手機不響）。
 
+## 社群（0104）
+
+三件事。前兩件預設關閉，後台「社群」頁看結果、「網站設定」開關；第三件是它們共用的紀錄。
+
+1. **每日素材**（`crates/seo/src/social.rs`，設定 `social.*`）：站長手動貼到 Threads／Instagram／Facebook 用，後台不代發。
+   - 每天到 `social.generate_hour`（台北時間）之後，或後台按「現在產生」，seo 服務挑 `social.daily_count` 篇有「鄉民怎麼說」的爆文
+     （36 小時內、不含例行文與補回的舊文、同看板最多 2 篇），加上兩天內最多人用的梗圖、當天討論最熱的連結各一則（可關）。
+     挑過的不會再挑（`seo.social_items` 的 `UNIQUE (kind, ref)`）。
+   - 全部候選一次送給 Claude（`social.model`），每則拿回 Threads、Facebook、Instagram 三段文字、標籤，以及「需不需要先確認」。
+     送出去的只有標題、看板、推噓數與推文重點；不送內文、作者、推文者。費用記在 `seo.usage` 的 `social`，受 `seo.budget.monthly_usd` 限制。
+   - 文案不合格（有網址、@、作者 ID、hashtag、長度不對）就不收，下一分鐘重試，最多 3 次。
+   - 連結不交給模型寫：後台依平台加上（`crates/admin-api/src/social.rs` 的 `final_text`）。Threads／Facebook 加
+     `?utm_source=<平台>&utm_medium=social` 的網址；Instagram 改寫「連結在個人檔案」並附標籤。公開站的 canonical 不受這些參數影響。
+   - `social.confirm_boards` 的看板與模型判斷敏感的，標成「需確認」，後台預設收合，不會消失。
+   - 圖片：文章用分享圖卡（`/api/og/a/<看板>/<代碼>.png`）。後台經 `/pubimg/…`（admin-web 轉給 public-web，只開 og、th、lp 三種路徑）
+     同源顯示與下載，CSP 不必放寬。
+   - 「已發到 X」只是紀錄（`seo.social_posts`）。訪客來源目前沒有統計：`ops.pageviews` 沒有來源欄位，這次沒有加。
+2. **頻道推播**（`crates/notifier/src/feed.rs`，設定 `feed.*`）：文章上到首頁「即時熱門」第一頁時（不論是不是爆文），
+   發到 Telegram 頻道（Bot API）與 Discord 頻道（Webhook）。
+   - 每分鐘看一次 `pub.feed_articles`（上過首頁即時熱門、仍公開、非補回）：上榜時間在「開啟推播之後」、6 小時內，
+     不在 `feed.exclude_boards`。開啟當下不補發之前的；服務重啟只回看 10 分鐘。訊息裡有目前的推噓數與上榜時一小時內增加的推文。
+   - 每篇每個頻道一列（`ops.feed_posts` 主鍵），送出前先記「送出時中斷」、送完才改成已送：寧可少發、不重發。
+   - 每小時上限 `feed.max_per_hour`（預設 12，保險用：2026-12-21～24 實測每天 40～61 篇上榜，單一小時最多 7 篇）：
+     超過時留推文最多的，其餘記成略過，不排隊。安靜時段（`feed.quiet_from`～`feed.quiet_to`）的也略過。
+   - Telegram 先試附分享圖卡（`sendPhoto`），被拒絕就改純文字；Discord 用 embed，`allowed_mentions` 清空。
+   - 429 照對方給的秒數等；連線失敗與 5xx 退避重試，最多 4 次；其他 4xx 不重試。錯誤訊息不含網址（token 在網址裡）。
+   - 文章下架（不在 `pub.feed_articles` 了）就刪掉發出去的訊息（30 天內的，每 5 分鐘看一次，盡力而為）。
+   - 憑證 `feed.telegram.bot_token`、`feed.telegram.chat_id`、`feed.discord.webhook_url` 在「網站設定 → 頻道推播」輸入，加密存在
+     `config.secrets`，只有 notifier 讀得到（RLS `notifier_feed`）。Webhook 只接受 `https://discord.com/api/webhooks/<數字>/<token>`。
+   - 後台「傳送測試訊息」排入 `ops.feed_tests`，notifier 約 15 秒內送出並寫回結果；不必先開啟推播。
+3. **上過首頁即時熱門的文章**（`archive.trend_seen`，`crates/public-api/src/feeds.rs` 的 `trend_loop`）：
+   - public-api 每 90 秒拿首頁預設畫面（即時熱門第一頁，`home_default`：和訪客開首頁同一段程式、同一份 30 秒快取，排名規則不另外寫一份），
+     把一小時內推文有增加的文章經 `pub.record_trending` 記下第一次上榜的時間。函式會再確認文章公開、不是補回的舊文。
+     首頁的排名規則改了，這份紀錄自動跟著改。
+   - 用它的地方：頻道推播（上面）、全站 RSS（`/rss.xml`：最近上榜的 30 篇，`pubDate` 是上榜時間；紀錄還空著時先用原本的清單）、
+     每日素材挑文章時優先。看板與話題的 RSS 不變。
+
 ## 備份
 
 - 每天 `backup.hour`（台灣時間）用 pg_dump 做**完整備份**（伺服器只有近期文章，所以不大），邊讀邊切成 32 MB 一段、每段用 `backup_key` 加密，

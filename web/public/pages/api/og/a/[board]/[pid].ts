@@ -49,7 +49,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   if (r.kind !== "ok") return res.status(r.kind === "notfound" || r.kind === "expired" ? 404 : r.kind === "maintenance" ? 503 : 502).end();
   const data = r.data;
   const key = `${board}/${pid}`;
-  const sig = JSON.stringify([data.title, data.up, data.down, data.hot, data.summary, data.board_title]);
+  const sig = JSON.stringify([data.title, data.up, data.down, data.arrow, data.gain, data.hot, data.summary, data.excerpt, data.board_title, data.author, data.pushes]);
   try {
     const hit = cache.get(key);
     let png: Buffer;

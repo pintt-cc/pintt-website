@@ -6,4 +6,5 @@ pub mod notify;
 pub mod ptt_text;
 pub mod search;
 pub mod settings;
+pub mod slug;
 pub mod topic_key;

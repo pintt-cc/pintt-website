@@ -569,3 +569,44 @@ async fn rejected_list_pages_back_the_board_off() {
     let b = db::next_backfill_board(&k.pool, &ids, true, 10, &last).await.unwrap().unwrap();
     assert_eq!(b.board_id, trade);
 }
+
+/// 看板列表喚醒複查的規則（2026-12-24：冷門文章略過中間複查後，十幾二十推的文章沒人叫醒、停在 0 推）
+#[tokio::test]
+async fn list_counts_wake_the_right_articles() {
+    let Some(k) = kit().await else { return };
+    let b: i16 = sqlx::query_scalar("INSERT INTO archive.boards (name) VALUES ('Wake') RETURNING id").fetch_one(&k.owner).await.unwrap();
+    // （代碼, 我們存的淨推文, 是否已爆, 上次擷取是幾小時前）
+    let rows: [(&str, i32, bool, i32); 9] = [
+        ("M.1700000001.A.001", 0, false, 5),   // 列表 8：越過公開門檻
+        ("M.1700000002.A.002", 0, false, 5),   // 列表 3：沒過門檻、跳得不夠
+        ("M.1700000003.A.003", 20, false, 5),  // 列表 31：跳了 11
+        ("M.1700000004.A.004", 20, false, 5),  // 列表 24：只多 4
+        ("M.1700000005.A.005", 150, true, 5),  // 列表 爆：已經爆了，同一格
+        ("M.1700000006.A.006", -34, false, 5), // 列表 X3：同一格
+        ("M.1700000007.A.007", -12, false, 5), // 列表 X3：不同格
+        ("M.1700000008.A.008", 0, false, 1),   // 列表 3：一小時前才抓過
+        ("M.1700000009.A.009", 7, false, 5),   // 列表 7：沒變
+    ];
+    for (pid, net, hot, hours) in rows {
+        sqlx::query(
+            "INSERT INTO archive.articles (board_id, ptt_id, index_title, index_author, posted_ts, state, captured_at, last_fetched_at, next_check_at, net_push, hot_at)
+             VALUES ($1, $2, 't', 'a', now() - interval '1 day', 'watching', now() - interval '1 day', now() - make_interval(hours => $4), now() + interval '20 days', $3,
+                     CASE WHEN $5 THEN now() END)",
+        )
+        .bind(b).bind(pid).bind(net).bind(hours).bind(hot)
+        .execute(&k.owner).await.unwrap();
+    }
+    let ids: Vec<String> = rows.iter().map(|r| r.0.to_owned()).collect();
+    let list = [8, 3, 31, 24, 100, -30, -30, 3, 7];
+    let woken = || async {
+        let v: Vec<String> = sqlx::query_scalar("SELECT right(ptt_id, 3) FROM archive.articles WHERE board_id = $1 AND next_check_at <= now() ORDER BY ptt_id").bind(b).fetch_all(&k.owner).await.unwrap();
+        v
+    };
+    // 熱門看板快掃：越過公開門檻、跳升夠多
+    assert_eq!(db::bump_from_index(&k.pool, b, &ids, &list, 100, 10, None).await.unwrap(), 2);
+    assert_eq!(woken().await, ["001", "003"]);
+    // 全面掃描：數字不一樣、而且三小時內沒抓過的都叫醒；同一格的、沒變的、剛抓過的不動
+    assert_eq!(db::bump_from_index(&k.pool, b, &ids, &list, 100, 10, Some(3)).await.unwrap(), 3);
+    assert_eq!(woken().await, ["001", "002", "003", "004", "007"]);
+    assert_eq!(db::sweep_boards(&k.pool, 72).await.unwrap().iter().map(|x| x.name.clone()).collect::<Vec<_>>(), ["Wake"]);
+}

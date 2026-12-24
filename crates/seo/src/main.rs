@@ -8,6 +8,7 @@
 //!   4. 每小時一次：審核模型審核達門檻的新話題；每週一次品質抽查。
 //!   5. 整理推文重點（seo.digest.enabled，見 digest.rs）：上一批匯入了就送下一批。
 //!   所有 Claude 呼叫都受每月預算限制（seo.budget.monthly_usd）。
+//! - 社群素材（social.enabled，見 social.rs）：每分鐘看一次要不要準備今天的貼文素材、有沒有人按了重新產生。
 //! - 試跑：`pintt-seo trial [篇數] [--rerun] [--no-thinking]`。
 
 mod audit;
@@ -17,6 +18,7 @@ mod indexnow;
 mod memes;
 mod quality;
 mod review;
+mod social;
 mod tagger;
 mod topics;
 
@@ -94,10 +96,16 @@ async fn main() -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(600));
     // 啟動後等一分鐘，讓公開站先起來（搜尋引擎會馬上來讀金鑰檔）
     tick.reset_after(Duration::from_secs(60));
+    // 社群素材：每分鐘看一次（後台按「現在產生」「重新產生」不用等十分鐘）
+    let mut social_tick = tokio::time::interval(Duration::from_secs(60));
+    social_tick.reset_after(Duration::from_secs(90));
     let mut n: u64 = 0;
     loop {
         tokio::select! {
             _ = term.recv() => break,
+            _ = social_tick.tick() => {
+                if let Err(e) = social::run(&ctx).await { warn!("準備社群素材失敗：{e:#}"); }
+            }
             _ = tick.tick() => {
                 if let Err(e) = indexnow::run(&ctx).await { warn!("IndexNow 失敗：{e:#}"); }
                 if let Err(e) = tagging(&ctx, n % 6 == 0).await { warn!("話題標註失敗：{e:#}"); }

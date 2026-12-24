@@ -8,7 +8,7 @@
 //! X（推特）的預覽標題只有帳號名、甚至只有「X」：卡片標題改用貼文內容，帳號放到來源那一行。
 
 use crate::{ApiError, ApiResult, AppState};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Duration, FixedOffset, Utc};
@@ -28,6 +28,12 @@ const LOOKBACK_DAYS: i64 = 62;
 const MIN_HEAT: i64 = 10;
 /// 貼它的文章分散在這麼多個不同的日子（台北時間）以上：常駐連結
 const STANDING_DAYS: usize = 4;
+/// 連結頁列出幾篇貼過它的文章、幾個相關連結
+const PAGE_ARTICLES: usize = 100;
+const PAGE_RELATED: usize = 6;
+/// 連結頁給搜尋引擎收錄的門檻：至少這麼多篇公開文章貼過它。
+/// 頁面上別處沒有的內容就是「哪些文章在討論這個連結」；只有一兩篇時，頁面幾乎只是那篇文章的重複。
+pub const INDEX_MIN_ARTICLES: usize = 3;
 /// X 的貼文內容當標題時最多幾個字
 const X_TITLE_CHARS: usize = 90;
 
@@ -64,6 +70,9 @@ struct Share {
     title: String,
     at: DateTime<Utc>,
     net: i32,
+    up: i32,
+    down: i32,
+    arrow: i32,
 }
 
 struct Link {
@@ -94,33 +103,13 @@ impl Link {
     }
 }
 
-type Cache = Option<(std::time::Instant, Arc<Vec<Link>>)>;
-static CACHE: tokio::sync::Mutex<Cache> = tokio::sync::Mutex::const_new(None);
-
-async fn load(state: &AppState) -> ApiResult<Arc<Vec<Link>>> {
-    // 鎖住整個載入過程：同時失效時只有一個去查資料庫
-    let mut c = CACHE.lock().await;
-    if let Some((t, v)) = c.as_ref() {
-        if t.elapsed().as_secs() < 300 {
-            return Ok(v.clone());
-        }
-    }
-    let routine = crate::routine_ids(state).await?;
-    let rows = sqlx::query(
-        "SELECT p.id, p.url, p.title, p.description, p.site_name, p.has_image, p.image_w, p.image_h, p.fetched_at, p.image_url,
-                a.id AS article_id, a.board, a.board_title, a.ptt_id, a.title AS article_title, a.posted_ts, a.net_push
-           FROM pub.link_previews p JOIN pub.articles a ON a.id = p.article_id
-          WHERE a.posted_ts > now() - make_interval(days => $1) AND p.title IS NOT NULL AND btrim(p.title) <> ''
-          ORDER BY a.posted_ts DESC, a.id DESC",
-    )
-    .bind(LOOKBACK_DAYS as i32)
-    .fetch_all(&state.pool)
-    .await?;
+/// 查回來的列（一列 = 一個連結被一篇文章貼了一次，新的文章在前）整理成連結；skip 裡的文章不算
+fn gather(rows: &[sqlx::postgres::PgRow], skip: &HashSet<i64>) -> Vec<Link> {
     let mut order: Vec<i64> = Vec::new();
     let mut by_id: HashMap<i64, Link> = HashMap::new();
-    for r in &rows {
+    for r in rows {
         let article_id: i64 = r.get("article_id");
-        if routine.contains(&article_id) {
+        if skip.contains(&article_id) {
             continue;
         }
         let id: i64 = r.get("id");
@@ -158,9 +147,45 @@ async fn load(state: &AppState) -> ApiResult<Arc<Vec<Link>>> {
             title: r.get::<Option<String>, _>("article_title").unwrap_or_default(),
             at: r.get("posted_ts"),
             net: r.get("net_push"),
+            up: r.get("push_up"),
+            down: r.get("push_down"),
+            arrow: r.get("push_arrow"),
         });
     }
-    let v: Arc<Vec<Link>> = Arc::new(order.into_iter().filter_map(|id| by_id.remove(&id)).collect());
+    order.into_iter().filter_map(|id| by_id.remove(&id)).collect()
+}
+
+/// 連結與貼它的文章：排行和連結頁查同樣的欄位，只有條件不同（SQL 要是寫死的字串，所以用巨集接起來）
+macro_rules! link_sql {
+    ($tail:literal) => {
+        concat!(
+            "SELECT p.id, p.url, p.title, p.description, p.site_name, p.has_image, p.image_w, p.image_h, p.fetched_at, p.image_url,
+                    a.id AS article_id, a.board, a.board_title, a.ptt_id, a.title AS article_title, a.posted_ts,
+                    a.net_push, a.push_up, a.push_down, a.push_arrow
+               FROM pub.link_previews p JOIN pub.articles a ON a.id = p.article_id
+              WHERE p.title IS NOT NULL AND btrim(p.title) <> '' AND ",
+            $tail
+        )
+    };
+}
+
+type Cache = Option<(std::time::Instant, Arc<Vec<Link>>)>;
+static CACHE: tokio::sync::Mutex<Cache> = tokio::sync::Mutex::const_new(None);
+
+async fn load(state: &AppState) -> ApiResult<Arc<Vec<Link>>> {
+    // 鎖住整個載入過程：同時失效時只有一個去查資料庫
+    let mut c = CACHE.lock().await;
+    if let Some((t, v)) = c.as_ref() {
+        if t.elapsed().as_secs() < 300 {
+            return Ok(v.clone());
+        }
+    }
+    let routine = crate::routine_ids(state).await?;
+    let rows = sqlx::query(link_sql!("a.posted_ts > now() - make_interval(days => $1) ORDER BY a.posted_ts DESC, a.id DESC"))
+    .bind(LOOKBACK_DAYS as i32)
+    .fetch_all(&state.pool)
+    .await?;
+    let v: Arc<Vec<Link>> = Arc::new(gather(&rows, &routine));
     *c = Some((std::time::Instant::now(), v.clone()));
     Ok(v)
 }
@@ -186,7 +211,7 @@ fn select<'a>(all: &'a [Link], since: DateTime<Utc>, board: Option<&str>, by_sha
     v
 }
 
-fn item(l: &Link, shares: &[&Share]) -> Value {
+fn item(l: &Link, shares: &[&Share], limit: usize) -> Value {
     // 推文多的討論在前
     let mut top: Vec<&&Share> = shares.iter().collect();
     top.sort_by_key(|s| (std::cmp::Reverse(s.net), std::cmp::Reverse(s.at)));
@@ -199,8 +224,9 @@ fn item(l: &Link, shares: &[&Share]) -> Value {
         "n": shares.len(), "heat": heat(shares.iter().copied()),
         "boards": shares.iter().map(|s| s.board.as_str()).collect::<HashSet<_>>().len(),
         "first": shares.last().map(|s| s.at), "last": shares.first().map(|s| s.at),
-        "articles": top.iter().take(ARTICLES).map(|s| json!({
-            "board": s.board, "board_title": s.board_title, "ptt_id": s.ptt_id, "title": s.title, "net": s.net, "posted_ts": s.at,
+        "articles": top.iter().take(limit).map(|s| json!({
+            "board": s.board, "board_title": s.board_title, "ptt_id": s.ptt_id, "title": s.title, "net": s.net,
+            "up": s.up, "down": s.down, "arrow": s.arrow, "posted_ts": s.at,
         })).collect::<Vec<_>>(),
     })
 }
@@ -211,7 +237,7 @@ pub async fn board_top(state: &AppState, board: &str, days: i64, n: usize) -> Ap
         return Ok(Vec::new());
     }
     let all = load(state).await?;
-    Ok(select(&all, Utc::now() - Duration::days(days), Some(board), false).iter().take(n).map(|(l, s)| item(l, s)).collect())
+    Ok(select(&all, Utc::now() - Duration::days(days), Some(board), false).iter().take(n).map(|(l, s)| item(l, s, ARTICLES)).collect())
 }
 
 #[derive(Deserialize)]
@@ -254,10 +280,67 @@ pub async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> 
     Ok(Json(json!({
         "site": crate::site_info(&s), "range": range, "sort": if by_shares { "shares" } else { "hot" }, "board": board,
         "page": page, "total": picked.len(), "has_more": picked.len() > page * PAGE,
-        "items": picked.iter().skip((page - 1) * PAGE).take(PAGE).map(|(l, sh)| item(l, sh)).collect::<Vec<_>>(),
+        "items": picked.iter().skip((page - 1) * PAGE).take(PAGE).map(|(l, sh)| item(l, sh, ARTICLES)).collect::<Vec<_>>(),
         "boards": boards.iter().take(12).map(|(n, (t, c))| json!({ "name": n, "title": t, "n": c })).collect::<Vec<_>>(),
         "nav_boards": crate::nav_boards(&state, &s, crate::public_cutoff(&s)).await?,
     })))
+}
+
+fn host(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_ascii_lowercase())).unwrap_or_default()
+}
+
+/// 相關的連結：同樣那幾篇文章也貼了的在前，再來是同一個網站的（討論熱的在前）
+fn related<'a>(all: &'a [Link], l: &Link) -> Vec<&'a Link> {
+    let here: HashSet<i64> = l.shares.iter().map(|s| s.article_id).collect();
+    let site = host(&l.url);
+    let mut v: Vec<(usize, i64, &Link)> = all
+        .iter()
+        .filter(|x| x.id != l.id && !x.standing())
+        .filter_map(|x| {
+            let together = x.shares.iter().filter(|s| here.contains(&s.article_id)).count();
+            let same_site = usize::from(!site.is_empty() && host(&x.url) == site);
+            (together * 2 + same_site > 0).then(|| (together * 2 + same_site, heat(x.shares.iter()), x))
+        })
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.id.cmp(&b.2.id)));
+    v.into_iter().take(PAGE_RELATED).map(|x| x.2).collect()
+}
+
+/// 連結頁：GET /api/link/{編號}。編號是 link_previews 的編號，網址上的代號由前台換算（pintt_common::slug）。
+/// 不限最近兩個月：頁面一旦有了就一直在，文章下架後它也跟著少一篇（從 pub.* 讀）
+pub async fn page(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let s = state.live.get();
+    let missing = ApiError(StatusCode::NOT_FOUND, "not_found");
+    if !s.bool("links.preview_enabled") || id < 1 {
+        return Err(missing);
+    }
+    let rows = sqlx::query(link_sql!("p.id = $1 AND ($2::timestamptz IS NULL OR a.posted_ts >= $2) ORDER BY a.posted_ts DESC, a.id DESC LIMIT 500"))
+    .bind(id)
+    .bind(crate::public_cutoff(&s))
+    .fetch_all(&state.pool)
+    .await?;
+    let Some(l) = gather(&rows, &HashSet::new()).into_iter().next() else { return Err(missing) };
+    let shares: Vec<&Share> = l.shares.iter().collect();
+    let all = load(&state).await?;
+    let mut v = item(&l, &shares, PAGE_ARTICLES);
+    v["host"] = json!(host(&l.url));
+    Ok(Json(json!({
+        "site": crate::site_info(&s), "link": v, "indexable": shares.len() >= INDEX_MIN_ARTICLES,
+        "related": related(&all, &l).iter().map(|x| item(x, &x.shares.iter().collect::<Vec<_>>(), 0)).collect::<Vec<_>>(),
+        "nav_boards": crate::nav_boards(&state, &s, crate::public_cutoff(&s)).await?,
+    })))
+}
+
+/// sitemap 用：可以收錄的連結頁（最近兩個月裡至少 INDEX_MIN_ARTICLES 篇文章貼過的；常駐連結也算，它們的頁面一樣有內容）
+pub async fn indexable(state: &AppState) -> ApiResult<Vec<i64>> {
+    if !state.live.get().bool("links.preview_enabled") {
+        return Ok(Vec::new());
+    }
+    let mut v: Vec<i64> = load(state).await?.iter().filter(|l| l.shares.len() >= INDEX_MIN_ARTICLES).map(|l| l.id).collect();
+    v.sort_unstable();
+    v.truncate(5000);
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -265,7 +348,7 @@ mod tests {
     use super::*;
 
     fn share(id: i64, board: &str, days_ago: i64, net: i32) -> Share {
-        Share { article_id: id, board: board.into(), board_title: board.into(), ptt_id: format!("M.{id}"), title: String::new(), at: Utc::now() - Duration::days(days_ago) - Duration::minutes(id), net }
+        Share { article_id: id, board: board.into(), board_title: board.into(), ptt_id: format!("M.{id}"), title: String::new(), at: Utc::now() - Duration::days(days_ago) - Duration::minutes(id), net, up: net, down: 0, arrow: 0 }
     }
 
     fn link(id: i64, mut shares: Vec<Share>) -> Link {
@@ -304,5 +387,21 @@ mod tests {
         assert_eq!(t("https://twitter.com/a/status/1", "某人 (@someone)", Some(" "), None), None);
         // 其他網站照舊
         assert_eq!(t("https://news.example.com/1", " 新聞標題 ", Some("說明"), Some("範例新聞")), Some(("新聞標題".into(), Some("範例新聞".into()), Some("說明".into()))));
+    }
+
+    #[test]
+    fn related_prefers_links_shared_by_the_same_articles() {
+        let l = |id: i64, url: &str, arts: &[i64]| Link { url: url.into(), ..link(id, arts.iter().map(|a| share(*a, "Gossiping", 0, 50)).collect()) };
+        let all = vec![
+            l(1, "https://news.example.com/a", &[1, 2]),
+            l(2, "https://other.example.org/x", &[2]),      // 同一篇文章也貼了
+            l(3, "https://www.news.example.com/b", &[9]),   // 同一個網站
+            l(4, "https://unrelated.example.net/", &[8]),
+        ];
+        assert_eq!(related(&all, &all[0]).iter().map(|x| x.id).collect::<Vec<_>>(), vec![2, 3]);
+        // 每篇文章的推、噓、箭頭都帶出去
+        let v = item(&all[0], &all[0].shares.iter().collect::<Vec<_>>(), 5);
+        assert_eq!((v["articles"][0]["up"].as_i64(), v["articles"][0]["down"].as_i64(), v["articles"][0]["arrow"].as_i64()), (Some(50), Some(0), Some(0)));
+        assert_eq!(item(&all[0], &all[0].shares.iter().collect::<Vec<_>>(), 0)["articles"].as_array().map(Vec::len), Some(0));
     }
 }

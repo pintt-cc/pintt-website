@@ -17,6 +17,16 @@
 		}
 	}
 
+	# 「社群」頁要顯示、下載公開站的圖（分享圖卡、梗圖縮圖、連結預覽圖）：同源轉給 public-web，
+	# 這樣後台的圖片來源仍然只有自己（CSP 的 img-src 不必放寬）。只開這三種本來就公開的圖片路徑
+	@pubimg path_regexp pubimg ^/pubimg(/api/(og/a|th|lp)/[A-Za-z0-9._/%-]+\.(png|webp))$
+	handle @pubimg {
+		rewrite * {re.pubimg.1}
+		reverse_proxy public-web:3000 {
+			header_up X-Real-IP {args[0]}
+		}
+	}
+
 	handle {
 		root * /srv/admin
 		try_files {path} {path}/index.html /404.html

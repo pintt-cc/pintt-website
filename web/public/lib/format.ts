@@ -1,3 +1,4 @@
+import { slugOf } from "./slug";
 const TZ = "Asia/Taipei";
 
 /** 2026/12/09 14:03（台灣時間，一律帶年份） */
@@ -141,7 +142,9 @@ export function hostOf(url: string) {
   }
 }
 
-export const memeHref = (id: number) => `/meme/${id}`;
+// 梗圖頁、連結頁的網址用打散過的代號，不直接放資料庫的流水號（見 lib/slug.ts）
+export const memeHref = (id: number) => `/meme/${slugOf("meme", id) ?? id}`;
+export const linkHref = (id: number) => `/link/${slugOf("link", id) ?? id}`;
 export const articleHref = (board: string, pid: string) => `/a/${board}/${pid}`;
 
 /** 文章標題；PTT 上有些文章沒有標題，空白時顯示替代文字（不然連結沒有可點的地方） */

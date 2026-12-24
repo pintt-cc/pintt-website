@@ -36,6 +36,7 @@ export default function App({ Component, pageProps }: AppProps) {
     { href: "/members/", label: "會員" },
     { href: "/topics/", label: "話題" },
     { href: "/memes/", label: "梗圖" },
+    { href: "/social/", label: "社群" },
     { href: "/storage/", label: "儲存與備份" },
     { href: "/ops/", label: "維運" },
     { href: "/audit/", label: "稽核紀錄" },

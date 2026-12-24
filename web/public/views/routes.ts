@@ -19,6 +19,7 @@ import * as Topics from "@/pages/topics";
 import * as Boards from "@/pages/boards";
 import * as Memes from "@/pages/memes";
 import * as Links from "@/pages/links";
+import * as LinkItem from "@/pages/link/[id]";
 import * as Fastest from "@/pages/fastest";
 import * as BoardStats from "@/pages/b/[board]/stats";
 import * as Meme from "@/pages/meme/[id]";
@@ -44,6 +45,7 @@ export const ROUTES: { pattern: string; mod: PageModule }[] = [
   { pattern: "/boards", mod: Boards },
   { pattern: "/memes", mod: Memes },
   { pattern: "/links", mod: Links },
+  { pattern: "/link/[id]", mod: LinkItem },
   { pattern: "/fastest", mod: Fastest },
   { pattern: "/b/[board]/stats", mod: BoardStats },
   { pattern: "/meme/[id]", mod: Meme },

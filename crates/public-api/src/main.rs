@@ -425,6 +425,31 @@ struct Masker {
     keep: usize,
 }
 
+/// 推文預覽從每篇的前幾則裡挑
+const PREVIEW_POOL: i32 = 300;
+/// 推文預覽一則最多幾個字
+const PREVIEW_CHARS: usize = 60;
+/// 每篇挑 3 則不同帳號的推文（$1 文章編號、$2 只看前幾則、$3 true = 每篇固定挑同樣三則，分享圖卡用：圖要能快取）。
+/// 應要求遮蔽的、沒有內容的不挑。挑出來的照原本的先後排
+const PUSH_PREVIEW_SQL: &str = "SELECT article_id, tag, user_id, content, time_text FROM (
+        SELECT d.*, row_number() OVER (PARTITION BY article_id ORDER BY CASE WHEN $3 THEN hashtext(user_id || article_id::text) ELSE (random() * 2147483647)::int END) AS rn
+          FROM (SELECT DISTINCT ON (article_id, user_id) article_id, ord, tag, user_id, content, time_text
+                  FROM pub.pushes
+                 WHERE article_id = ANY($1) AND ord < $2 AND NOT masked AND user_id IS NOT NULL AND length(btrim(coalesce(content, ''))) >= 2
+                 ORDER BY article_id, user_id, CASE WHEN $3 THEN ord::float8 ELSE random() END) d
+     ) x WHERE rn <= 3 ORDER BY article_id, ord";
+
+/// 最多 max 個字，超過的截掉加「…」
+fn clip(s: &str, max: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= max {
+        return t.to_owned();
+    }
+    let mut out: String = t.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
 impl Masker {
     fn new(s: &Settings) -> Masker {
         Masker { on: s.bool("site.mask_ids"), keep: s.int("site.mask_keep").clamp(1, 8) as usize }
@@ -789,13 +814,26 @@ impl Drop for LoadingCleanup {
     }
 }
 
-async fn home(State(state): State<AppState>, Query(q): Query<HomeQuery>) -> ApiResult<Json<Value>> {
-    let key = format!(
+fn home_key(q: &HomeQuery) -> String {
+    format!(
         "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         q.board, q.range, q.date, q.period, q.all, q.cat, q.topic, q.thread, q.sort, q.page
-    );
-    let v = single_flight(key, || async { home_load(&state, q).await.map(|j| j.0) }).await?;
+    )
+}
+
+async fn home(State(state): State<AppState>, Query(q): Query<HomeQuery>) -> ApiResult<Json<Value>> {
+    let v = single_flight(home_key(&q), || async { home_load(&state, q).await.map(|j| j.0) }).await?;
     Ok(Json((*v).clone()))
+}
+
+/// 首頁預設畫面（即時熱門第一頁）的資料。參數和前台開首頁時送的一樣，所以是同一段程式、同一份快取：
+/// 「上過首頁即時熱門」的紀錄（feeds::trend_loop）看到的，就是訪客看到的那一頁。
+pub(crate) async fn home_default(state: &AppState) -> ApiResult<Arc<Value>> {
+    let q = HomeQuery {
+        board: None, range: Some("today".into()), date: None, period: None, all: None, cat: None, topic: None, thread: None,
+        sort: Some("trend".into()), page: Some(1),
+    };
+    single_flight(home_key(&q), || async { home_load(state, q).await.map(|j| j.0) }).await
 }
 
 async fn home_load(state: &AppState, q: HomeQuery) -> ApiResult<Json<Value>> {
@@ -994,9 +1032,60 @@ async fn home_load(state: &AppState, q: HomeQuery) -> ApiResult<Json<Value>> {
         .collect(),
         None => vec![],
     };
+    let shown = &rows[..rows.len().min(size as usize)];
+    let mut items = card_items(state, &s, &mk, shown).await?;
+    for (v, r) in items.iter_mut().zip(shown) {
+        if topic_id.is_some() {
+            v["topic_main"] = json!(r.get::<bool, _>("topic_main"));
+        }
+        if trend {
+            v["gain"] = json!(r.get::<Option<i32>, _>("gain").unwrap_or(0).max(0));
+        }
+    }
+    // 查不到收錄清單時回 null，讓正常公開頁面保留既有的收錄狀態。
+    let indexable = match list_sitemap_key(&q) {
+        Some((group, field, key)) if page == 1 && !items.is_empty() && s.bool("site.indexable") => {
+            sitemap_snapshot(state, &s).await.map(|snapshot| sitemap_has_list(&snapshot, group, field, key, board))
+        }
+        _ => None,
+    };
+    let topic = match topic_id {
+        Some(id) => {
+            let mut info = topic_info(state, id).await?;
+            info["indexable"] = json!(indexable);
+            Some(info)
+        }
+        None => None,
+    };
+    // 首頁（沒有任何篩選）：本週熱門話題
+    let front = board.is_none() && q.cat.is_none() && topic_id.is_none() && q.period.is_none() && q.date.is_none() && page == 1;
+    let hot_topics: Vec<Value> = if front {
+        trending(&state).await?.into_iter().take(16).map(|(w, n)| json!({ "t": w, "n": n })).collect()
+    } else {
+        vec![]
+    };
+
+    let ticker = ticker_items(&state, cutoff).await?;
+
+    // 竄升最快（不含每天固定的例行文）
+    let rising: Vec<Value> = rising_list(&state, cutoff).await?.into_iter().take(5).map(|(_, v)| v).collect();
+
+    let boards = nav_boards(&state, &s, cutoff).await?;
+
+    Ok(Json(json!({
+        "site": site_info(&s), "boards": boards, "board_title": board_title, "categories": categories, "total": total, "items": items, "has_more": has_more, "page": page,
+        "pages": pages, "ticker": ticker, "rising": rising, "topic": topic, "trending_topics": hot_topics, "thread": thread_info, "indexable": indexable,
+    })))
+}
+
+// ---------- 文章頁 ----------
+
+/// 列表卡片要的資料（圖、預覽縮圖、熱度曲線、推文預覽、內文開頭）：rows 是 pub.articles 的列
+/// （要有 list_item 用的欄位和 body），回傳順序和 rows 一樣。首頁列表和爆文排行共用。
+async fn card_items(state: &AppState, s: &Settings, mk: &Masker, rows: &[sqlx::postgres::PgRow]) -> ApiResult<Vec<Value>> {
     // 卡片上的圖、預覽縮圖、熱度曲線、前幾則推文：這一頁的文章一次查完（每種一個查詢）。
     // 原本寫成每篇文章各自的子查詢，每個子查詢都要重新確認文章是公開的，一頁 30 篇要 1～2 秒
-    let ids: Vec<i64> = rows.iter().take(size as usize).map(|r| r.get::<i64, _>("id")).collect();
+    let ids: Vec<i64> = rows.iter().map(|r| r.get::<i64, _>("id")).collect();
     type ById<T> = std::collections::HashMap<i64, Vec<T>>;
     // (顯示的網址, 長寬比, 本站縮圖的雜湊)，依文章裡出現的順序。卡片只顯示前 8 張：每篇只取 8 張回來，另外帶總張數
     // （量過：推文最多的那種列表頁，20 篇文章有 964 張圖，用得到的只有 160 張）
@@ -1057,29 +1146,21 @@ async fn home_load(state: &AppState, q: HomeQuery) -> ApiResult<Json<Value>> {
     {
         heat.entry(h.get("article_id")).or_default().push((h.get("taken_at"), h.get("net_push")));
     }
-    // 前 6 則推文：只讀每篇開頭的幾則（ord 從 0 起算；有些位置是轉錄等不顯示的，所以多讀一些）
+    // 卡片上的推文預覽：每篇隨機挑 3 則，三則是不同帳號（同一個人只取一則），太長的截斷。
+    // 以前固定顯示開頭幾則，每篇都是搶頭香的那幾句。只從前 PREVIEW_POOL 則裡挑，大文章不用整篇讀；
+    // 列表有 30 秒快取，所以大約每半分鐘換一批。
     let mut tops: ById<Value> = ById::new();
-    for p in sqlx::query(
-        "SELECT article_id, tag, user_id, content, masked, time_text FROM pub.pushes WHERE article_id = ANY($1) AND ord < 24 ORDER BY article_id, ord",
-    )
-    .bind(&ids)
-    .fetch_all(&state.pool)
-    .await?
-    {
-        let list = tops.entry(p.get("article_id")).or_default();
-        if list.len() < 6 {
-            list.push(json!({
-                "tag": p.get::<String, _>("tag"), "user_id": p.get::<Option<String>, _>("user_id").map(|u| mk.id(&u)),
-                "content": p.get::<Option<String>, _>("content"), "masked": p.get::<bool, _>("masked"),
-                "time_text": p.get::<String, _>("time_text"),
-            }));
-        }
+    for p in sqlx::query(PUSH_PREVIEW_SQL).bind(&ids).bind(PREVIEW_POOL).bind(false).fetch_all(&state.pool).await? {
+        tops.entry(p.get("article_id")).or_default().push(json!({
+            "tag": p.get::<String, _>("tag"), "user_id": p.get::<Option<String>, _>("user_id").map(|u| mk.id(&u)),
+            "content": p.get::<Option<String>, _>("content").map(|c| clip(&c, PREVIEW_CHARS)), "masked": false,
+            "time_text": p.get::<String, _>("time_text"),
+        }));
     }
     let items: Vec<Value> = rows
         .iter()
-        .take(size as usize)
         .map(|r| {
-            let mut v = list_item(r, &mk);
+            let mut v = list_item(r, mk);
             let id: i64 = r.get("id");
             let title: String = r.get("title");
             v["excerpt"] = json!(r.get::<Option<String>, _>("body").and_then(|b| pintt_common::ptt_text::excerpt(Some(&title), &mk.body(&b), 140)));
@@ -1098,52 +1179,11 @@ async fn home_load(state: &AppState, q: HomeQuery) -> ApiResult<Json<Value>> {
                 .map(|h| h.iter().filter(|(t, _)| *t <= posted + Duration::hours(24)).map(|(t, n)| json!([t, n])).collect::<Vec<_>>())
                 .unwrap_or_default());
             v["top"] = json!(tops.get(&id).cloned().unwrap_or_default());
-            if topic_id.is_some() {
-                v["topic_main"] = json!(r.get::<bool, _>("topic_main"));
-            }
-            if trend {
-                v["gain"] = json!(r.get::<Option<i32>, _>("gain").unwrap_or(0).max(0));
-            }
             v
         })
         .collect();
-    // 查不到收錄清單時回 null，讓正常公開頁面保留既有的收錄狀態。
-    let indexable = match list_sitemap_key(&q) {
-        Some((group, field, key)) if page == 1 && !items.is_empty() && s.bool("site.indexable") => {
-            sitemap_snapshot(state, &s).await.map(|snapshot| sitemap_has_list(&snapshot, group, field, key, board))
-        }
-        _ => None,
-    };
-    let topic = match topic_id {
-        Some(id) => {
-            let mut info = topic_info(state, id).await?;
-            info["indexable"] = json!(indexable);
-            Some(info)
-        }
-        None => None,
-    };
-    // 首頁（沒有任何篩選）：本週熱門話題
-    let front = board.is_none() && q.cat.is_none() && topic_id.is_none() && q.period.is_none() && q.date.is_none() && page == 1;
-    let hot_topics: Vec<Value> = if front {
-        trending(&state).await?.into_iter().take(16).map(|(w, n)| json!({ "t": w, "n": n })).collect()
-    } else {
-        vec![]
-    };
-
-    let ticker = ticker_items(&state, cutoff).await?;
-
-    // 竄升最快（不含每天固定的例行文）
-    let rising: Vec<Value> = rising_list(&state, cutoff).await?.into_iter().take(5).map(|(_, v)| v).collect();
-
-    let boards = nav_boards(&state, &s, cutoff).await?;
-
-    Ok(Json(json!({
-        "site": site_info(&s), "boards": boards, "board_title": board_title, "categories": categories, "total": total, "items": items, "has_more": has_more, "page": page,
-        "pages": pages, "ticker": ticker, "rising": rising, "topic": topic, "trending_topics": hot_topics, "thread": thread_info, "indexable": indexable,
-    })))
+    Ok(items)
 }
-
-// ---------- 文章頁 ----------
 
 /// 討論串顯示用的標題：去掉開頭的 Re:／Fw:
 fn thread_title(t: &str) -> String {
@@ -1747,7 +1787,7 @@ async fn build_sitemap(state: &AppState, cutoff: Option<DateTime<Utc>>) -> ApiRe
     .collect();
     let v = Arc::new(json!({ "indexable": true, "articles": articles, "boards": boards, "trend_boards": trend_boards,
         "days": days, "periods": periods, "cats": cats, "topics": topic_words, "threads": threads,
-        "memes": state.live.get().bool("memes.enabled"), "links": state.live.get().bool("links.preview_enabled"), "board_stats": ranks::indexable_boards(state).await?, "meme_pages": memes::indexable(state).await? }));
+        "memes": state.live.get().bool("memes.enabled"), "links": state.live.get().bool("links.preview_enabled"), "board_stats": ranks::indexable_boards(state).await?, "meme_pages": memes::indexable(state).await?, "link_pages": links::indexable(state).await? }));
     Ok(v)
 }
 
@@ -1857,6 +1897,8 @@ async fn main() -> Result<()> {
         trust_proxy: env("TRUST_PROXY", Some("false"))? == "true",
     };
     tokio::spawn(sitemap_refresh_loop(state.clone()));
+    // 記下上過首頁即時熱門的文章（頻道推播、全站 RSS 用）
+    tokio::spawn(feeds::trend_loop(state.clone()));
     let app = Router::new()
         .route("/api/site", get(site))
         .route("/api/sitemap", get(sitemap))
@@ -1869,6 +1911,7 @@ async fn main() -> Result<()> {
         .route("/api/th/{name}", get(card_thumb))
         .route("/api/nav", post(nav))
         .route("/api/links", get(links::list))
+        .route("/api/link/{id}", get(links::page))
         .route("/api/fastest", get(ranks::fastest))
         .route("/api/board-stats/{board}", get(ranks::board_stats))
         .route("/api/card/{board}/{pid}", get(feeds::card))

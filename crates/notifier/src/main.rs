@@ -5,12 +5,14 @@
 //!   問題開始時通知一次，持續時依設定間隔再提醒，恢復時再通知一次。
 //! - 門檻全部來自網站設定。
 //! - 客服信箱：IMAP 收信、SMTP 寄出後台排入的回覆（見 mail.rs）。
+//! - 頻道推播：文章變爆時發到 Telegram／Discord 頻道（見 feed.rs，設定 feed.*，預設關閉）。
 
 #[path = "../../ops-agent/src/proto.rs"]
 #[allow(dead_code)]
 mod proto;
 #[path = "../../ops-agent/src/client.rs"]
 mod client;
+mod feed;
 mod mail;
 
 use anyhow::{bail, Context, Result};
@@ -383,6 +385,7 @@ async fn main() -> Result<()> {
         std::sync::Arc::new(Cipher::from_file(&env("SECRETS_KEY_FILE", "/run/secrets/secrets_key"))?),
     ));
 
+    let mut feed = feed::Feed::new(ctx.pool.clone(), Cipher::from_file(&env("SECRETS_KEY_FILE", "/run/secrets/secrets_key"))?, ctx.http.clone());
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut send_tick = tokio::time::interval(Duration::from_secs(15));
     let mut check_tick = tokio::time::interval(Duration::from_secs(60));
@@ -394,6 +397,7 @@ async fn main() -> Result<()> {
             _ = term.recv() => break,
             _ = send_tick.tick() => {
                 if let Err(e) = drain(&ctx).await { warn!("送通知失敗：{e:#}"); }
+                if let Err(e) = feed.tick(&ctx.live.get()).await { warn!("頻道推播失敗：{e:#}"); }
             }
             _ = check_tick.tick() => {
                 if let Err(e) = evaluate(&ctx, n % 60 == 0).await { warn!("異常偵測失敗：{e:#}"); }

@@ -127,9 +127,10 @@ export default function Layout({
         <div className="wrap">
           <Link href="/" className="logo-chip" aria-label="PinTT 首頁"><Logo cell={4} /></Link>
           <nav className="nav" aria-label="看板" ref={navRef}>
-            <Link href="/" className={!activeBoard && !/^\/(memes?|links|fastest)(\/|$)/.test(pathname) ? "on" : ""}>熱門</Link>
+            <Link href="/" className={!activeBoard && !/^\/(memes?|links?|fastest)(\/|$)/.test(pathname) ? "on" : ""}>熱門</Link>
             {site?.memes && <Link href="/memes" className={/^\/memes?(\/|$)/.test(pathname) ? "on" : ""}>梗圖</Link>}
-            {site?.links && <Link href="/links" className={/^\/links(\/|$)/.test(pathname) ? "on" : ""}>轉貼</Link>}
+            {/* 排行：爆文排行、轉貼排行（頁面裡可以互相切換），連結頁也算在這一區 */}
+            <Link href={site?.links ? "/links" : "/fastest"} className={/^\/(links?|fastest)(\/|$)/.test(pathname) ? "on" : ""}>排行</Link>
             {list.map((b) => (
               <Link key={b.name} href={`/b/${b.name}`} className={activeBoard === b.name ? "on" : ""}>{b.title}</Link>
             ))}
@@ -169,7 +170,7 @@ export default function Layout({
           <span className="sp" />
           {/* 瀏覽器能直接安裝就跳出安裝視窗，不能的話看說明；已經從主畫面開啟時不顯示 */}
           <Link href="/about#install" className="install-link" onClick={(e) => { if (promptInstall()) e.preventDefault(); }}>加到主畫面</Link>
-          <Link href="/fastest">最快爆文</Link>
+          <Link href="/fastest">爆文排行</Link>
           {/* 訂閱來源是 XML，不是頁面：用一般連結 */}
           <a href={rss?.href ?? "/rss.xml"}>RSS</a>
           <Link href="/about">關於</Link>

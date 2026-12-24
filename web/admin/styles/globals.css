@@ -190,3 +190,17 @@ section[id^="cat-"] .secrets { margin-bottom: 8px; }
 .meme-card { display: flex; flex-direction: column; gap: 6px; }
 .meme-card img, .meme-none { width: 100%; height: 170px; object-fit: contain; background: rgba(128, 128, 128, .12); border-radius: 8px; }
 .meme-none { display: flex; align-items: center; justify-content: center; }
+
+/* 社群：每日素材 */
+.social-item { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 16px; padding: 14px 0; border-top: 1px solid var(--line); }
+.social-media img { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; display: block; }
+.social-noimg { border: 1px dashed var(--line); border-radius: 8px; padding: 28px 8px; text-align: center; }
+.social-media-actions, .social-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.social-title { margin: 0 0 8px; line-height: 1.6; }
+.social-title .badge { margin-left: 0; margin-right: 6px; }
+.social-tabs { margin-bottom: 8px; }
+.social-text { width: 100%; font: inherit; line-height: 1.6; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; resize: vertical; }
+.social-confirm { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+.social-confirm summary { cursor: pointer; padding: 4px 0; }
+a.button { display: inline-block; text-decoration: none; padding: 3px 8px; font-size: 0.86em; border-radius: 6px; border: 1px solid var(--line); color: var(--text); }
+@media (max-width: 720px) { .social-item { grid-template-columns: 1fr; } .social-media { max-width: 360px; } }

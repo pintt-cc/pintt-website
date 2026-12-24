@@ -233,7 +233,8 @@ pub async fn test_notification(State(state): State<AppState>, me: Admin) -> ApiR
 
 /// 後台可以設定的第三方憑證（只能寫、不能讀回）
 const SECRET_KEYS: &[&str] =
-    &[NTFY_TOKEN_KEY, "r2.access_key_id", "r2.secret_access_key", "resend.api_key", "turnstile.secret_key", "offsite.username", "offsite.password", "mail.password", "anthropic.api_key"];
+    &[NTFY_TOKEN_KEY, "r2.access_key_id", "r2.secret_access_key", "resend.api_key", "turnstile.secret_key", "offsite.username", "offsite.password", "mail.password", "anthropic.api_key",
+      "feed.telegram.bot_token", "feed.telegram.chat_id", "feed.discord.webhook_url"];
 
 #[derive(Deserialize)]
 pub struct TokenReq {
@@ -299,8 +300,31 @@ fn r2_key_format(key: &str, t: &str) -> ApiResult<()> {
             "Secret Access Key 應為 64 碼英數字；請確認不是貼到 Token value"
         })),
         "anthropic.api_key" if !t.starts_with("sk-ant-") => Err(ApiError::BadRequest("Anthropic API Key 應以 sk-ant- 開頭")),
+        // 頻道推播的憑證：格式不對的話 notifier 會當成沒設定，在這裡就擋下來、說清楚哪裡不對
+        "feed.telegram.bot_token" if !feed_token_ok(t) => Err(ApiError::BadRequest("機器人 token 的格式是「數字:一長串英數字」（BotFather 給的那一整串）")),
+        "feed.telegram.chat_id" if !feed_chat_ok(t) => Err(ApiError::BadRequest("頻道 ID 請填 @頻道名稱（公開頻道），或 -100 開頭的數字 ID")),
+        "feed.discord.webhook_url" if !feed_webhook_ok(t) => Err(ApiError::BadRequest("Webhook 網址應以 https://discord.com/api/webhooks/ 開頭，後面是數字與一串英數字，不要帶 ? 之後的參數")),
         _ => Ok(()),
     }
+}
+
+// 和 notifier 的 feed.rs 同一套規則（那邊在送出前也會再檢查一次）
+fn feed_token_ok(t: &str) -> bool {
+    t.split_once(':').is_some_and(|(id, s)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && s.len() >= 30 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+fn feed_chat_ok(c: &str) -> bool {
+    match c.strip_prefix('@') {
+        Some(name) => name.len() >= 4 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        None => c.trim_start_matches('-').len() >= 5 && c.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) && c.matches('-').count() <= 1,
+    }
+}
+
+fn feed_webhook_ok(u: &str) -> bool {
+    let Some(rest) = u.strip_prefix("https://discord.com/api/webhooks/").or_else(|| u.strip_prefix("https://discordapp.com/api/webhooks/")) else { return false };
+    let mut p = rest.split('/');
+    let (Some(id), Some(tok), None) = (p.next(), p.next(), p.next()) else { return false };
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && tok.len() >= 20 && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// 圖片儲存狀況：各後端的張數與大小、R2 金鑰是否已設定

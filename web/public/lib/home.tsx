@@ -170,7 +170,7 @@ export default function HomePage(p: Props) {
           <section className="panel ranks">
             <h2>排行榜</h2>
             <div className="chips-row">
-              <Link href="/fastest" className="chip">最快爆文</Link>
+              <Link href="/fastest" className="chip">爆文排行</Link>
               {data.site.links && <Link href="/links" className="chip">轉貼排行</Link>}
               {data.site.memes && <Link href="/memes" className="chip">梗圖牆</Link>}
               {board && <Link href={`/b/${board}/stats`} className="chip">{boardTitle}板數據</Link>}

@@ -1,14 +1,16 @@
 // 轉貼排行：這段時間 PTT 上被轉貼、討論最熱的外部連結。每張卡片是連結的預覽，下面列出在討論它的文章。
-// 卡片牆只用 CSS（多欄），伺服器端就排好；分頁是一般連結，沒有 JavaScript 也能翻。
+// 卡片牆只用 CSS（格線，橫的先排：名次高的在最上面一排），伺服器端就排好；分頁是一般連結，沒有 JavaScript 也能翻。
+// 點卡片先跳出視窗（連結的預覽與討論它的文章），要去原始網站再按按鈕；每個連結也有自己的頁面 /link/<代號>。
 import type { GetServerSideProps } from "next";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useState, type MouseEvent } from "react";
 import Dropdown from "@/components/Dropdown";
 import Layout from "@/components/Layout";
+import LinkDialog, { LinkArticles, LinkImage, linkSite } from "@/components/LinkView";
 import RankTabs from "@/components/RankTabs";
 import Status from "@/components/Status";
 import { api, bbsFromCookie } from "@/lib/api";
-import { articleHref, fmtShort, hostOf, num, titleOf } from "@/lib/format";
+import { linkHref, num } from "@/lib/format";
 import type { SharedLink, SharedLinks } from "@/lib/types";
 
 type Props = { ok: true; bbs: boolean; data: SharedLinks } | { ok: false; bbs: boolean; kind: "maintenance" | "error" | "notfound" };
@@ -41,39 +43,35 @@ export const getServerSideProps: GetServerSideProps<Props> = async ({ req, res, 
   return { props: { ok: false, bbs, kind } };
 };
 
-function Card({ l, rank }: { l: SharedLink; rank: number }) {
-  const [bad, setBad] = useState(false);
-  const image = useRef<HTMLImageElement>(null);
-  // 圖在 React 接手前就載入失敗的話收不到 onError：接手後補看一次
-  useEffect(() => { const img = image.current; setBad(Boolean(img?.complete && !img.naturalWidth)); }, [l.img]);
-  // X 的貼文：API 已經把貼文內容放到標題、帳號放到來源
-  const site = l.site || hostOf(l.url).replace(/^www\./, "");
+function Card({ l, rank, onOpen }: { l: SharedLink; rank: number; onOpen: () => void }) {
+  // 點卡片先開視窗；沒有 JavaScript、或用新分頁開（Ctrl、⌘、中鍵）時是連結頁
+  const click = (e: MouseEvent) => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    onOpen();
+  };
   return (
     <article className="lk-card">
-      <a className="lk-main" href={l.url} target="_blank" rel="noopener noreferrer nofollow ugc">
-        {l.img && !bad && (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img ref={image} className="lk-img" src={l.img} alt="" loading={rank > 6 ? "lazy" : undefined} width={l.w ?? undefined} height={l.h ?? undefined}
-               referrerPolicy={l.ext ? "no-referrer" : undefined} onError={() => setBad(true)} />
-        )}
-        <span className="lk-site"><b className="lk-rank">{rank}</b>{site}</span>
+      <Link className="lk-main" href={linkHref(l.id)} prefetch={false} onClick={click}>
+        <LinkImage l={l} eager={rank <= 6} className="lk-img" />
+        <span className="lk-site"><b className="lk-rank">{rank}</b>{linkSite(l)}</span>
         <strong className="lk-title">{l.title}</strong>
         {l.description && <span className="lk-desc">{l.description}</span>}
-      </a>
-      <div className="lk-stat">
-        <span className="hot-num">{num(l.heat)} 推</span>
-        <span className="muted">{l.n > 1 ? `${l.n} 篇文章轉貼` : "1 篇文章"}{l.boards > 1 ? `・${l.boards} 個看板` : ""}</span>
-      </div>
-      <ul className="lk-arts">
-        {l.articles.map((a) => (
-          <li key={`${a.board}/${a.ptt_id}`}>
-            <Link href={articleHref(a.board, a.ptt_id)}>{titleOf(a.title)}</Link>
-            <span className="muted">{a.board_title || a.board}・{a.net > 0 ? `${a.net} 推・` : ""}{fmtShort(a.posted_ts)}</span>
-          </li>
-        ))}
-        {l.n > l.articles.length && <li className="muted">還有 {l.n - l.articles.length} 篇</li>}
-      </ul>
+      </Link>
+      <LinkArticles articles={l.articles} />
+      {l.n > l.articles.length && <Link className="lk-more muted" href={linkHref(l.id)} prefetch={false}>還有 {l.n - l.articles.length} 篇 ›</Link>}
     </article>
+  );
+}
+
+function Wall({ items, start }: { items: SharedLink[]; start: number }) {
+  const [open, setOpen] = useState<SharedLink | null>(null);
+  return (
+    <>
+      {/* 橫的先排（1 2 3／4 5 6）：名次高的在最上面一排 */}
+      <div className="lk-wall">{items.map((l, i) => <Card key={l.id} l={l} rank={start + i + 1} onOpen={() => setOpen(l)} />)}</div>
+      {open && <LinkDialog key={open.id} l={open} onClose={() => setOpen(null)} />}
+    </>
   );
 }
 
@@ -103,7 +101,7 @@ export default function LinksPage(p: Props) {
         <p className="muted meme-note">這段時間才開始有人貼的連結，依討論它的文章推文數合計排行。天天有人貼的常駐連結（行情表、賽程表）與例行文章不算。</p>
         {d.items.length === 0
           ? <div className="empty">這段時間還沒有夠熱的連結。<br />試試「一週內」{d.board ? "或其他看板" : ""}。</div>
-          : <div className="lk-wall">{d.items.map((l, i) => <Card key={l.id} l={l} rank={start + i + 1} />)}</div>}
+          : <Wall key={self} items={d.items} start={start} />}
         {(d.page > 1 || d.has_more) && (
           <nav className="pager" aria-label="分頁" style={{ marginTop: 20 }}>
             {d.page > 1 && <Link className="btn pg" href={`/links${query(d, { page: d.page - 1 })}`} rel="prev">上一頁</Link>}

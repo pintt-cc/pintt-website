@@ -102,9 +102,47 @@ pub async fn bump_missing_from_index(
     .rows_affected())
 }
 
-/// 依看板列表上的推文數提早複查：還沒爆、列表顯示已達門檻，或比我們上次看到的多了 jump 以上，就排到現在。
+/// 公開門檻：淨推文超過這個數就公開（和 pub.articles 的條件一致，見 0060）
+pub const PUBLIC_NET: i32 = 5;
+
+/// 全面掃描的看板：已啟用、最近 hours 小時內有還在追蹤的文章（文章多的在前）
+pub async fn sweep_boards(pool: &PgPool, hours: i64) -> Result<Vec<Board>> {
+    let rows = sqlx::query(
+        r"SELECT b.id, b.name, b.started_at
+            FROM archive.boards b
+            JOIN (SELECT board_id, count(*) AS n FROM archive.articles
+                   WHERE state = 'watching' AND backfill_at IS NULL AND captured_at IS NOT NULL
+                     AND posted_ts > now() - make_interval(hours => $1::int)
+                   GROUP BY board_id) a ON a.board_id = b.id
+           WHERE b.enabled
+           ORDER BY a.n DESC, b.name",
+    )
+    .bind(hours as i32)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Board { id: r.get("id"), name: r.get("name"), started_at: r.get("started_at") })
+        .collect())
+}
+
+/// 依看板列表上的推文數提早複查，排到現在。兩種情況：
+/// 1. 還沒爆的：列表顯示已達爆文門檻、比我們上次看到的多了 jump 以上，或越過公開門檻（我們存的還沒超過、列表上已經超過）。
+/// 2. any_change_hours = Some(h)（全面掃描）：列表上的數字和我們存的不一樣、而且距離上次擷取超過 h 小時。
+///    列表的數字不是每個都精確：「爆」只代表 100 以上，「X3」代表 -30～-39，在同一格裡的算沒變。
+///
+/// 2026-12-20 起冷門文章略過中間複查（cold_final_only），剛發文時每篇都是 0 推、全被當成冷門；
+/// 只靠第 1 種喚醒的話，後來累積到十幾二十推的文章永遠停在 0 推、達不到公開門檻（八卦板公開文章少了一半）。
 /// 剛查過（10 分鐘內）或本來就快要查（5 分鐘內）的不動。回傳提早的篇數。
-pub async fn bump_from_index(pool: &PgPool, board_id: i16, ids: &[String], nrecs: &[i32], threshold: i32, jump: i32) -> Result<u64> {
+pub async fn bump_from_index(
+    pool: &PgPool,
+    board_id: i16,
+    ids: &[String],
+    nrecs: &[i32],
+    threshold: i32,
+    jump: i32,
+    any_change_hours: Option<i32>,
+) -> Result<u64> {
     if ids.is_empty() {
         return Ok(0);
     }
@@ -112,16 +150,23 @@ pub async fn bump_from_index(pool: &PgPool, board_id: i16, ids: &[String], nrecs
         r"UPDATE archive.articles a SET next_check_at = now()
             FROM unnest($2::text[], $3::int[]) AS x(pid, nrec)
            WHERE a.board_id = $1 AND a.ptt_id = x.pid
-             AND a.state = 'watching' AND a.hot_at IS NULL AND a.captured_at IS NOT NULL
+             AND a.state = 'watching' AND a.captured_at IS NOT NULL
              AND a.next_check_at > now() + interval '5 minutes'
              AND coalesce(a.last_fetched_at, '-infinity') < now() - interval '10 minutes'
-             AND (x.nrec >= least($4, 100) OR x.nrec - a.net_push >= $5)",
+             AND ((a.hot_at IS NULL AND (x.nrec >= least($4, 100) OR x.nrec - a.net_push >= $5 OR (a.net_push <= $6 AND x.nrec > $6)))
+               OR ($7::int IS NOT NULL
+                   AND coalesce(a.last_fetched_at, '-infinity') < now() - make_interval(hours => $7::int)
+                   AND CASE WHEN x.nrec >= 100 THEN a.net_push < 100
+                            WHEN x.nrec < 0 THEN a.net_push NOT BETWEEN x.nrec - 9 AND x.nrec
+                            ELSE x.nrec <> a.net_push END))",
     )
     .bind(board_id)
     .bind(ids)
     .bind(nrecs)
     .bind(threshold)
     .bind(jump)
+    .bind(PUBLIC_NET)
+    .bind(any_change_hours)
     .execute(pool)
     .await?
     .rows_affected())

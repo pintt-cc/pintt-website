@@ -5,6 +5,7 @@
 // 分檔後在 Google Search Console 可以分開看各類頁面的收錄狀況。
 import type { GetServerSideProps } from "next";
 import { api } from "@/lib/api";
+import { linkHref, memeHref } from "@/lib/format";
 import type { Site } from "@/lib/types";
 
 type Sm = {
@@ -20,6 +21,7 @@ type Sm = {
   links?: boolean;
   board_stats?: string[];
   meme_pages?: number[];
+  link_pages?: number[];
   threads?: { board: string; root: string }[];
 };
 
@@ -66,9 +68,11 @@ function pageUrls(sm: Sm): [string, string][] {
     ["/topics", "<changefreq>daily</changefreq>"],
     ...(sm.memes ? [["/memes", "<changefreq>hourly</changefreq>"] as [string, string]] : []),
     ...(sm.links ? [["/links", "<changefreq>hourly</changefreq>"] as [string, string]] : []),
+    // 爆文排行（網址沿用 /fastest）
     ["/fastest", "<changefreq>hourly</changefreq>"],
     ...(sm.board_stats ?? []).map((b): [string, string] => [`/b/${enc(b)}/stats`, "<changefreq>daily</changefreq>"]),
-    ...(sm.meme_pages ?? []).map((id): [string, string] => [`/meme/${id}`, ""]),
+    ...(sm.meme_pages ?? []).map((id): [string, string] => [memeHref(id), ""]),
+    ...(sm.link_pages ?? []).map((id): [string, string] => [linkHref(id), ""]),
     ["/about", ""],
     ...(sm.trend_boards ?? []).map((b): [string, string] => [`/b/${enc(b)}`, "<changefreq>hourly</changefreq>"]),
     ...sm.boards.map((b): [string, string] => [`/b/${enc(b)}/all`, "<changefreq>hourly</changefreq>"]),

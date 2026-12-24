@@ -22,8 +22,12 @@ export type Memes = {
 export type SharedLink = {
   id: number; url: string; title: string; description: string | null; site: string | null; img: string | null; ext?: boolean; w: number | null; h: number | null;
   n: number; heat: number; boards: number; first: string; last: string;
-  articles: { board: string; board_title: string; ptt_id: string; title: string; net: number; posted_ts: string }[];
+  articles: SharedArticle[];
 };
+/** 貼了這個連結的一篇文章 */
+export type SharedArticle = { board: string; board_title: string; ptt_id: string; title: string; net: number; up: number; down: number; arrow: number; posted_ts: string };
+/** 連結頁（/link/<代號>） */
+export type LinkPage = { site: Site; link: SharedLink & { host: string }; indexable: boolean; related: SharedLink[]; nav_boards: Board[] };
 export type SharedLinks = {
   site: Site; range: string; sort: string; board: string | null; page: number; total: number; has_more: boolean;
   items: SharedLink[]; boards: (Board & { n: number })[]; nav_boards: Board[];
@@ -72,11 +76,13 @@ export type ArticleData = {
   /** 爬升最快：最近一小時推文增加最多的文章（不含本篇與每天固定的例行文） */
   rising?: Brief[];
 };
-/** 最快爆文：mins = 發文後幾分鐘淨推文到 hot_net */
+/** 看板數據頁列的最快爆文：mins = 發文後幾分鐘淨推文到 hot_net */
 export type FastItem = { id: number; board: string; board_title: string; ptt_id: string; title: string; posted_ts: string; net: number; up: number; down: number; mins: number };
+/** 爆文排行的一篇：和列表卡片一樣的資料，加上名次與幾分鐘爆 */
+export type HotRankItem = Item & { mins: number; rank: number };
 export type Fastest = {
-  site: Site; range: string; board: string | null; hot_net: number; page: number; total: number; has_more: boolean;
-  items: FastItem[]; boards: (Board & { n: number })[]; nav_boards: Board[];
+  site: Site; range: string; sort: string; board: string | null; hot_net: number; page: number; total: number; has_more: boolean;
+  items: HotRankItem[]; boards: (Board & { n: number })[]; nav_boards: Board[];
 };
 /** 看板數據（近 days_span 天的公開文章；時間是台北時間） */
 export type BoardStats = {

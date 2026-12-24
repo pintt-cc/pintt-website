@@ -78,6 +78,7 @@ async fn main() -> Result<()> {
     let worker = tokio::spawn(worker_loop(pool.clone(), client.clone(), cipher.clone(), live.clone()));
     let names = tokio::spawn(board_names_loop(pool.clone(), client.clone()));
     let heat = tokio::spawn(heat_scan_loop(pool.clone(), client.clone(), live.clone()));
+    let sweep = tokio::spawn(sweep_loop(pool.clone(), client.clone(), live.clone()));
     let backfill = tokio::spawn(backfill::run(pool.clone(), cipher.clone(), live.clone()));
     let backfill_moptt = tokio::spawn(backfill::run_moptt(pool.clone(), cipher.clone(), live.clone()));
     let backfill_pttbest = tokio::spawn(backfill::run_pttbest(pool.clone(), cipher.clone(), live.clone()));
@@ -88,6 +89,7 @@ async fn main() -> Result<()> {
         r = worker => error!(?r, "worker 迴圈結束"),
         r = names => error!(?r, "看板名稱迴圈結束"),
         r = heat => error!(?r, "熱度掃描迴圈結束"),
+        r = sweep => error!(?r, "全面掃描迴圈結束"),
         r = backfill => error!(?r, "補舊文（pttweb）迴圈結束"),
         r = backfill_moptt => error!(?r, "補舊文（moptt）迴圈結束"),
         r = backfill_pttbest => error!(?r, "補舊文（ptt.best）迴圈結束"),
@@ -182,7 +184,7 @@ async fn heat_scan_loop(pool: sqlx::PgPool, client: Arc<ptt::Client>, live: sett
                     if !ptt::valid_board(&b.name) {
                         continue;
                     }
-                    match scan_heat(&pool, &client, &b, cutoff, max_pages, threshold, jump).await {
+                    match scan_heat(&pool, &client, &b, cutoff, max_pages, threshold, jump, None).await {
                         Ok((p, n, m)) => {
                             pages += p;
                             bumped += n;
@@ -199,8 +201,58 @@ async fn heat_scan_loop(pool: sqlx::PgPool, client: Arc<ptt::Client>, live: sett
     }
 }
 
+/// 全面掃描：距離上次擷取不到這麼久的文章不因為「數字不一樣」重抓（還在漲的交給分級排程與熱門看板快掃）
+const SWEEP_MIN_AGE_HOURS: i32 = 3;
+/// 啟動後多久做第一次全面掃描（重啟頻繁時不要每次都立刻翻一千頁）
+const SWEEP_FIRST_DELAY: Duration = Duration::from_secs(20 * 60);
+
+/// 全面掃描：每隔幾小時翻過所有看板最近幾天的列表頁，推文數和我們存的不一樣的文章才排入複查。
+/// 冷門文章略過中間複查之後（cold_final_only），後來才有人推的文章靠這裡發現；沒變的就等最終檢查點。
+/// 熱門看板快掃（heat_scan_loop）只看 15 個看板、12 小時內、而且要跳升夠多才喚醒，兩者互補。
+async fn sweep_loop(pool: sqlx::PgPool, client: Arc<ptt::Client>, live: settings::Live) -> Result<()> {
+    tokio::time::sleep(SWEEP_FIRST_DELAY).await;
+    loop {
+        let s = live.get();
+        if !s.bool("crawler.sweep.enabled") {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            continue;
+        }
+        let every = Duration::from_secs(3600 * s.int("crawler.sweep.interval_hours").max(1) as u64);
+        let started = std::time::Instant::now();
+        let hours = s.int("crawler.sweep.hours");
+        let max_pages = s.int("crawler.sweep.max_pages") as u32;
+        let threshold = s.int("crawler.hot_threshold") as i32;
+        let jump = s.int("crawler.heat_scan.jump") as i32;
+        let (mut boards_n, mut pages, mut bumped, mut missing) = (0u32, 0u32, 0u64, 0u64);
+        match db::sweep_boards(&pool, hours).await {
+            Ok(boards) => {
+                let cutoff = chrono::Utc::now() - chrono::Duration::hours(hours);
+                for b in boards {
+                    if !ptt::valid_board(&b.name) {
+                        continue;
+                    }
+                    boards_n += 1;
+                    match scan_heat(&pool, &client, &b, cutoff, max_pages, threshold, jump, Some(SWEEP_MIN_AGE_HOURS)).await {
+                        Ok((p, n, m)) => {
+                            pages += p;
+                            bumped += n;
+                            missing += m;
+                        }
+                        Err(e) => warn!(board = %b.name, error = %e, "全面掃描失敗"),
+                    }
+                }
+            }
+            Err(e) => warn!(error = %e, "讀取全面掃描看板失敗"),
+        }
+        info!(boards = boards_n, pages, bumped, missing, hours, secs = started.elapsed().as_secs(), "全面掃描完成");
+        tokio::time::sleep(every.saturating_sub(started.elapsed()).max(Duration::from_secs(600))).await;
+    }
+}
+
 /// 一個看板：從最新一頁往回翻到 cutoff 之前發的文章（或頁數上限）。
+/// any_change_hours：全面掃描用，見 db::bump_from_index。
 /// 回傳（頁數, 因推文數提早複查篇數, 列表上不見了而提早複查的篇數）。
+#[allow(clippy::too_many_arguments)]
 async fn scan_heat(
     pool: &sqlx::PgPool,
     client: &ptt::Client,
@@ -209,6 +261,7 @@ async fn scan_heat(
     max_pages: u32,
     threshold: i32,
     jump: i32,
+    any_change_hours: Option<i32>,
 ) -> Result<(u32, u64, u64)> {
     let mut path = ptt::index_path(&b.name);
     let (mut pages, mut bumped) = (0u32, 0u64);
@@ -224,7 +277,7 @@ async fn scan_heat(
         let page = ptt::parse_index(&html);
         let (ids, nrecs): (Vec<String>, Vec<i32>) =
             page.entries.iter().filter_map(|e| e.nrec.map(|n| (e.ptt_id.clone(), n))).unzip();
-        bumped += db::bump_from_index(pool, b.id, &ids, &nrecs, threshold, jump).await?;
+        bumped += db::bump_from_index(pool, b.id, &ids, &nrecs, threshold, jump, any_change_hours).await?;
         for e in &page.entries {
             if let Some(t) = ptt::id_timestamp(&e.ptt_id) {
                 span = Some(span.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))));

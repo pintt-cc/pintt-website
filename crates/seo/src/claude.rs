@@ -14,6 +14,18 @@ use std::time::Duration;
 use tracing::warn;
 
 const BASE: &str = "https://api.anthropic.com";
+/// 測試用：把 API 位址換成本機的假伺服器（只在測試編譯時存在，而且只接受 127.0.0.1）
+#[cfg(test)]
+pub static TEST_BASE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn base() -> String {
+    #[cfg(test)]
+    if let Some(b) = TEST_BASE.lock().unwrap().as_ref() {
+        assert!(b.starts_with("http://127.0.0.1:"));
+        return b.clone();
+    }
+    BASE.to_string()
+}
 const API_VERSION: &str = "2026-10-21";
 pub const KEY_NAME: &str = "anthropic.api_key";
 /// Opus／Sonnet／Fable 被安全分類器拒答時，由伺服器改用其他模型重試（批次不支援）
@@ -375,7 +387,7 @@ pub async fn message(ctx: &Ctx, key: &str, mut req: Value) -> Result<Value> {
     if beta.is_some() {
         req["fallbacks"] = json!("default");
     }
-    let (st, text) = send(ctx, key, reqwest::Method::POST, &format!("{BASE}/v1/messages"), Some(&req.to_string()), beta).await?;
+    let (st, text) = send(ctx, key, reqwest::Method::POST, &format!("{}/v1/messages", base()), Some(&req.to_string()), beta).await?;
     if st != 200 {
         return Err(api_error(st, &text));
     }
@@ -579,11 +591,12 @@ mod tests {
 
 /// 需要資料庫的測試（審查 P2-24、P2-25）：`scripts/test-db.sh up` 後設定 PINTT_TEST_DB；沒設定就略過。以 pintt_seo 角色執行。
 #[cfg(test)]
-mod db_tests {
+pub(crate) mod db_tests {
     use super::*;
     use sqlx::Executor;
 
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// 用到測試資料庫的測試共用（包含 social.rs 的）：它們會清空同幾張表，不能同時跑
+    pub(crate) static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     async fn pools() -> Option<(sqlx::PgPool, sqlx::PgPool, tokio::sync::MutexGuard<'static, ()>)> {
         let Some(url) = std::env::var("PINTT_TEST_DB").ok().filter(|u| !u.is_empty()) else {

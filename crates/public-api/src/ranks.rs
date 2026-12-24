@@ -1,4 +1,4 @@
-//! 最快爆文排行與看板數據。
+//! 爆文排行（最快爆文、最熱爆文）與看板數據。
 //!
 //! 最快爆文：發文後幾分鐘淨推文（推 − 噓）到 100。時間用推文自己的時間（PTT 記到分鐘）算，
 //! 不用 hot_at：那是爬蟲「發現它爆了」的時間，2026-12 量到前一次快照平均在 30 分鐘前、發現時多半已經 106 推以上，
@@ -149,23 +149,41 @@ async fn board_fastest(state: &AppState, board: &str, n: usize) -> ApiResult<Vec
 pub struct ListQuery {
     range: Option<String>,
     board: Option<String>,
+    sort: Option<String>,
     page: Option<usize>,
 }
 
-/// GET /api/fastest?range=today|week|month&board=&page=
+/// 爆文排行的排序：by_net = 最熱爆文（現在的淨推文多的在前）；否則最快爆文（已經是載入時的順序）
+fn rank<'a>(mut v: Vec<&'a Fast>, by_net: bool) -> Vec<&'a Fast> {
+    if by_net {
+        v.sort_by(|a, b| b.net.cmp(&a.net).then(a.mins.cmp(&b.mins)).then(b.at.cmp(&a.at)).then(a.id.cmp(&b.id)));
+    }
+    v
+}
+
+/// GET /api/fastest?range=today|week|month&sort=fast|hot&board=&page=：爆文排行。
+/// 每一篇是和首頁列表一樣的卡片資料（crate::card_items），另外帶 mins = 發文後幾分鐘爆。回應快取 30 秒（和列表共用那一套）
 pub async fn fastest(State(state): State<AppState>, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+    let board = q.board.as_deref().filter(|b| !b.is_empty());
+    if board.is_some_and(|b| !crate::valid_board(b)) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    }
+    let key = format!("fastest|{:?}|{:?}|{:?}|{:?}", q.range, board, q.sort, q.page);
+    let v = crate::single_flight(key, || async { fastest_load(&state, &q).await }).await?;
+    Ok(Json((*v).clone()))
+}
+
+async fn fastest_load(state: &AppState, q: &ListQuery) -> ApiResult<Value> {
     let s = state.live.get();
     let (range, days) = match q.range.as_deref() {
         Some("today") => ("today", 1),
         Some("month") => ("month", 31),
         _ => ("week", 7),
     };
+    let by_net = q.sort.as_deref() == Some("hot");
     let board = q.board.as_deref().filter(|b| !b.is_empty());
-    if board.is_some_and(|b| !crate::valid_board(b)) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-    }
     let page = q.page.unwrap_or(1).clamp(1, 200);
-    let all = load(&state).await?;
+    let all = load(state).await?;
     let since = Utc::now() - Duration::days(days);
     let in_range: Vec<&Fast> = all.iter().filter(|f| f.at > since).collect();
     // 有上榜文章的看板（不受目前選的看板影響），多的在前
@@ -175,14 +193,37 @@ pub async fn fastest(State(state): State<AppState>, Query(q): Query<ListQuery>) 
     }
     let mut boards: Vec<_> = boards.into_iter().collect();
     boards.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(b.0)));
-    let picked: Vec<&&Fast> = in_range.iter().filter(|f| board.is_none_or(|b| f.board.eq_ignore_ascii_case(b))).collect();
-    Ok(Json(json!({
-        "site": crate::site_info(&s), "range": range, "board": board, "hot_net": HOT_NET,
+    let picked = rank(in_range.iter().copied().filter(|f| board.is_none_or(|b| f.board.eq_ignore_ascii_case(b))).collect(), by_net);
+    let shown: Vec<&Fast> = picked.iter().copied().skip((page - 1) * PAGE).take(PAGE).collect();
+    // 這一頁的卡片資料：和首頁列表同一個做法。期間內被下架的文章查不到，就不列
+    let ids: Vec<i64> = shown.iter().map(|f| f.id).collect();
+    let rows = sqlx::query(
+        "SELECT a.id, a.board, a.board_title, a.ptt_id, a.source_url, a.title, a.author, a.posted_ts, a.hot_at,
+                a.net_push, a.push_up, a.push_down, a.push_arrow, a.deleted_on_ptt, a.published, a.body
+           FROM pub.articles a WHERE a.id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&state.pool)
+    .await?;
+    let mk = crate::Masker::new(&s);
+    let mut cards: HashMap<i64, Value> = crate::card_items(state, &s, &mk, &rows).await?.into_iter().filter_map(|v| Some((v["id"].as_i64()?, v))).collect();
+    let items: Vec<Value> = shown
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let mut v = cards.remove(&f.id)?;
+            v["mins"] = json!(f.mins);
+            v["rank"] = json!((page - 1) * PAGE + i + 1);
+            Some(v)
+        })
+        .collect();
+    Ok(json!({
+        "site": crate::site_info(&s), "range": range, "sort": if by_net { "hot" } else { "fast" }, "board": board, "hot_net": HOT_NET,
         "page": page, "total": picked.len(), "has_more": picked.len() > page * PAGE,
-        "items": picked.iter().skip((page - 1) * PAGE).take(PAGE).map(|f| fast_item(f)).collect::<Vec<_>>(),
+        "items": items,
         "boards": boards.iter().take(12).map(|(n, (t, c))| json!({ "name": n, "title": t, "n": c })).collect::<Vec<_>>(),
-        "nav_boards": crate::nav_boards(&state, &s, crate::public_cutoff(&s)).await?,
-    })))
+        "nav_boards": crate::nav_boards(state, &s, crate::public_cutoff(&s)).await?,
+    }))
 }
 
 type StatsCache = HashMap<String, (std::time::Instant, Arc<Value>)>;
@@ -327,6 +368,16 @@ mod tests {
     fn fast(id: i64, board: &str, title: &str, day: u32, mins: i64) -> Fast {
         Fast { id, board: board.into(), board_title: board.into(), ptt_id: format!("M.{id}"), title: title.into(),
                at: at(&format!("2026-12-{day:02}T12:00:00+08:00")), net: 120, up: 130, down: 10, mins }
+    }
+
+    #[test]
+    fn hottest_sorts_by_net_pushes_and_fastest_keeps_its_order() {
+        let n = |id, mins, net| Fast { net, ..fast(id, "Gossiping", "t", 22, mins) };
+        // 載入時已經照「幾分鐘爆」排好
+        let all = [n(1, 5, 150), n(2, 9, 900), n(3, 30, 900), n(4, 60, 101)];
+        let ids = |v: Vec<&Fast>| v.iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids(rank(all.iter().collect(), false)), vec![1, 2, 3, 4]);
+        assert_eq!(ids(rank(all.iter().collect(), true)), vec![2, 3, 1, 4], "推文一樣多時，爆得快的在前");
     }
 
     #[test]
