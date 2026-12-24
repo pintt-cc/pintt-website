@@ -277,8 +277,8 @@ pub async fn claim_due(pool: &PgPool, limit: i64) -> Result<Vec<Job>> {
            FROM (SELECT id FROM archive.articles
                   WHERE next_check_at <= now() AND state IN ('watching', 'public')
                     AND watch_stopped_at IS NULL
-                  -- 還沒擷取過的新文章優先（立即備份），其他依到期時間
-                  ORDER BY captured_at IS NULL DESC, next_check_at
+                  -- 還沒擷取過的新文章優先（立即備份），再來是一天內的文章（正在熱的不能被全面掃描叫醒的一大批舊文擋住），其他依到期時間
+                  ORDER BY captured_at IS NULL DESC, coalesce(posted_ts > now() - interval '1 day', false) DESC, next_check_at
                   LIMIT $1
                   FOR UPDATE SKIP LOCKED) d,
                 archive.boards b

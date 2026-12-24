@@ -143,6 +143,7 @@ export default function About({ bbs, site, failure }: Props) {
               <ul>
                 <li>註冊時的 Email 只用來寄送驗證信，本站不保存 Email 原文，只保存無法還原的雜湊值以避免重複註冊；密碼以不可逆的方式保存，驗證器金鑰加密保存。</li>
                 <li>登入、註冊等事件會記錄 IP 的雜湊值，用來防止濫用，保留 90 天。</li>
+                <li>收藏：沒登入時，收藏的文章、梗圖與連結只存在你這個瀏覽器裡（網站資料），本站不保存；打開收藏清單時，瀏覽器會把收藏的編號送來查標題，查完就丟，不留紀錄。登入後，瀏覽器裡的收藏會匯入帳戶並保存在本站，才能在不同裝置看到；在收藏清單移除就會刪掉。</li>
                 <li>要刪除帳號，請寄信至 <SupportMail />。</li>
               </ul>
 
@@ -154,6 +155,7 @@ export default function About({ bbs, site, failure }: Props) {
               <ul>
                 <li>登入：會員登入狀態（閒置 30 天自動登出），只用於維持登入。</li>
                 <li>偏好：是否使用「BBS 風格」。</li>
+                <li>沒登入時的收藏存在瀏覽器的網站資料（localStorage），不是 Cookie，不會隨每次連線送出。</li>
                 <li>Cloudflare 為了安全與防機器人驗證，可能另外設定必要的 Cookie。</li>
                 <li>本站不使用廣告或追蹤用的 Cookie。停用 Cookie 後仍可瀏覽公開頁面，但無法登入。</li>
               </ul>

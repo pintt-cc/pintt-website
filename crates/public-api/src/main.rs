@@ -4,6 +4,7 @@
 //! - 維護模式、每 IP 流量限制、文章瀏覽紀錄（加密 IP＋帶金鑰雜湊，保留天數由設定決定）。
 //! - 每個頁面一次請求：首頁回傳列表＋動態看板＋竄升；文章頁回傳全文＋推文＋圖片＋熱度。
 
+mod bookmarks;
 mod counts;
 mod limiter;
 mod feeds;
@@ -1912,6 +1913,7 @@ async fn main() -> Result<()> {
         .route("/api/nav", post(nav))
         .route("/api/links", get(links::list))
         .route("/api/link/{id}", get(links::page))
+        .route("/api/bookmarks", post(bookmarks::resolve))
         .route("/api/fastest", get(ranks::fastest))
         .route("/api/board-stats/{board}", get(ranks::board_stats))
         .route("/api/card/{board}/{pid}", get(feeds::card))

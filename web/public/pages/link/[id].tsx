@@ -3,7 +3,8 @@
 import type { GetServerSideProps } from "next";
 import Link from "next/link";
 import Layout from "@/components/Layout";
-import { LinkArticles, LinkImage, linkSite, OUT_REL } from "@/components/LinkView";
+import { LinkBookmark } from "@/components/Bookmark";
+import { LinkArticles, linkSite, LinkZoom, OUT_REL } from "@/components/LinkView";
 import Status from "@/components/Status";
 import { api, bbsFromCookie } from "@/lib/api";
 import { fmtShort, linkHref, num } from "@/lib/format";
@@ -15,8 +16,10 @@ type Props = { ok: true; bbs: boolean; data: LinkPage } | { ok: false; bbs: bool
 export const getServerSideProps: GetServerSideProps<Props> = async ({ req, res, params }) => {
   const bbs = bbsFromCookie(req);
   const n = idOf("link", String(params?.id ?? ""));
-  const r = n !== null ? await api<LinkPage>(req, `/api/link/${n}`) : { kind: "notfound" as const };
-  if (r.kind === "ok") return { props: { ok: true, bbs, data: r.data } };
+  const r = n !== null ? await api<LinkPage | { moved: number }>(req, `/api/link/${n}`) : { kind: "notfound" as const };
+  // 和別的連結併成一張（同一篇文章裡預覽完全相同的幾個網址）：轉到留下的那一頁
+  if (r.kind === "ok" && "moved" in r.data) return { redirect: { destination: linkHref(r.data.moved), statusCode: 308 } };
+  if (r.kind === "ok") return { props: { ok: true, bbs, data: r.data as LinkPage } };
   const kind = r.kind === "maintenance" ? "maintenance" as const : r.kind === "notfound" ? "notfound" as const : "error" as const;
   res.statusCode = kind === "maintenance" ? 503 : kind === "notfound" ? 404 : 502;
   return { props: { ok: false, bbs, kind } };
@@ -46,14 +49,14 @@ export default function LinkItemPage(p: Props) {
       <div className="wrap mp" key={l.id}>
         <nav className="muted mp-crumb" aria-label="目前位置"><Link href="/links">轉貼排行</Link> › {title}</nav>
         <div className="lp-top">
-          <LinkImage l={l} eager className="lp-img" />
+          <LinkZoom l={l} className="lp-img" />
           <div className="mp-side">
             <span className="lk-site">{site}</span>
             <h1>{l.title}</h1>
             {l.description && <p className="muted lp-desc">{l.description}</p>}
             <p className="mp-sum"><strong>{num(l.n)}</strong> 篇文章貼了這個連結・合計 <strong>{num(l.heat)}</strong> 推{l.boards > 1 ? `・${l.boards} 個看板` : ""}</p>
             <p className="muted lp-when">最早 {fmtShort(l.first)}{l.n > 1 ? `・最近 ${fmtShort(l.last)}` : ""}</p>
-            <div><a className="btn primary lk-out" href={l.url} target="_blank" rel={OUT_REL}>前往原始連結 ↗</a></div>
+            <div className="lk-acts"><a className="btn primary lk-out" href={l.url} target="_blank" rel={OUT_REL}>前往原始連結 ↗</a><LinkBookmark id={l.id} /></div>
             <p className="muted lp-url">{l.url}</p>
           </div>
         </div>

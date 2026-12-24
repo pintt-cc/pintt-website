@@ -189,6 +189,8 @@ PostgreSQL 17。每個服務有自己的資料庫角色，**只給需要的表�
 - **搜尋**（`/search`）：只搜標題，空白分隔的關鍵字都要出現（`pintt_common::search`，ILIKE）。沒登入走 public-api（公開爆文）；登入後瀏覽器改呼叫 member-api `/search`，依會員權限過濾（同 `visible_sql!`）。資料量變大、變慢時再考慮全文索引。
 - public-api 只讀 `pub.*`：公開期間（`site.public_days`）、遮蔽、ID 遮字都已在檢視表或 API 內處理，**不會把 IP 或未公開內容送到前端**。
 - 會員功能直接由瀏覽器呼叫 `/api/m/*`（member-api）：註冊（Turnstile + Email 驗證）、登入（密碼 + TOTP）、收藏、閱讀。
+- **收藏不用登入**（`web/public/lib/bookmarks.ts`）：沒登入時文章、梗圖、連結的編號存在瀏覽器（localStorage `pintt.bookmarks.v1`，每種 500 筆），清單的標題與縮圖向 public-api `POST /api/bookmarks` 查（只讀 `pub.*`，不公開的只回「已移除」，什麼都不存）。登入後第一次用到收藏時，瀏覽器把那一份送到 member-api `POST /bookmarks/import`（`members.bookmark_import`），成功才清掉；之後以帳戶為準。會員收藏的連結（`members.link_bookmarks`）只存編號，內容一樣由 public-api 回。pintt-viewer 是另一個網域，不顯示收藏按鈕。
+- **轉貼排行把一模一樣的預覽併成一張**（`public-api/src/links.rs` 的 `merge`）：同網站、同標題、同說明、同一張圖，而且至少在同一篇文章裡一起出現過才併（只看長相會把「Login • Instagram」底下成千上萬個網址併在一起）。代表是編號最小的；其他編號的連結頁 308 到代表，也不進 sitemap。
 - **會員能看到什麼**（`member-api/src/reading.rs`）：公開期間內的爆文，或者（是爆文，或有「整個看板」權限）且符合該文章分類的權限
   （還在 PTT 上未滿／已滿 3 天、已刪除的各種原因）。每位會員的權限在後台個別調整，新會員用 `member.default.*`。
 - 會員看不到某篇時，member-api 回 403 並說明原因（例如「發文滿 3 天後才能檢視」與預計時間），不回標題與內文；

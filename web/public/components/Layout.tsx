@@ -147,6 +147,11 @@ export default function Layout({
             <button type="button" className="btn bbs-btn" onClick={toggle} aria-pressed={bbs}>
               <span className="switch" aria-hidden="true" /><span>BBS<span className="hide-sm"> 風格</span></span>
             </button>
+            {/* 收藏不用登入（存在瀏覽器；登入後存在帳戶） */}
+            <Link href="/bookmarks" rel="nofollow" prefetch={false} className="btn icon-btn hdr-bm" aria-label="我的收藏" title="我的收藏">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4.5L5 21V4a1 1 0 0 1 1-1z" /></svg>
+              <span className="hide-sm">收藏</span>
+            </Link>
             <MemberLinks />
           </div>
         </div>

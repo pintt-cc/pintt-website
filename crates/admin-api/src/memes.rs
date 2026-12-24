@@ -14,21 +14,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
 
-#[derive(Deserialize)]
-pub struct ListQuery {
-    /// reported（預設：有待處理檢舉）、flagged（AI 覺得有疑慮）、shown（牆上的）、hidden（已拿掉）
-    status: Option<String>,
-    offset: Option<i64>,
-}
-
-pub async fn list(State(state): State<AppState>, me: Admin, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
-    me.require(Role::Observer)?;
-    let status = q.status.unwrap_or_else(|| "reported".into());
-    if !matches!(status.as_str(), "reported" | "flagged" | "shown" | "hidden") {
-        return Err(ApiError::BadRequest("狀態錯誤"));
-    }
-    let items: Vec<Value> = sqlx::query(
-        r"WITH r AS (
+/// 這個模組用到的 SQL 都放在這裡：測試會用 pintt_admin 的身分每一句跑一次（少一個權限整頁就壞）
+const LIST_SQL: &str = r"WITH r AS (
                 SELECT m.group_id, count(*) AS n, array_agg(DISTINCT r.reason) AS reasons, max(r.created_at) AS last
                   FROM archive.meme_reports r JOIN archive.memes m ON m.sha256 = r.sha256 WHERE r.handled_at IS NULL GROUP BY m.group_id
           ), h AS (
@@ -54,8 +41,31 @@ pub async fn list(State(state): State<AppState>, me: Admin, Query(q): Query<List
              AND CASE $1 WHEN 'reported' THEN r.n > 0 WHEN 'hidden' THEN h.group_id IS NOT NULL
                          WHEN 'flagged' THEN h.group_id IS NULL AND g.flag <> 'none' ELSE h.group_id IS NULL END
            ORDER BY r.last DESC NULLS LAST, h.hidden_at DESC NULLS LAST, u.users DESC, u.articles DESC, g.id
-           LIMIT 60 OFFSET $2",
-    )
+           LIMIT 60 OFFSET $2";
+const OPEN_SQL: &str = "SELECT count(DISTINCT m.group_id) FROM archive.meme_reports r JOIN archive.memes m ON m.sha256 = r.sha256 WHERE r.handled_at IS NULL";
+const EXISTS_SQL: &str = "SELECT EXISTS (SELECT 1 FROM archive.meme_groups WHERE id = $1 AND merged_into IS NULL)";
+const HIDE_SQL: &str = "INSERT INTO archive.meme_hidden (sha256, hidden_by, note) SELECT sha256, $2, $3 FROM archive.memes WHERE group_id = $1 ON CONFLICT DO NOTHING";
+const SHOW_SQL: &str = "DELETE FROM archive.meme_hidden WHERE sha256 IN (SELECT sha256 FROM archive.memes WHERE group_id = $1)";
+const CLEAR_SQL: &str = "UPDATE archive.meme_groups SET flag = 'none' WHERE id = $1";
+const EDIT_SQL: &str = "UPDATE archive.meme_groups SET title = $2, ocr_text = $3, read_at = coalesce(read_at, now()), read_frames = true WHERE id = $1";
+const MINE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM archive.memes WHERE sha256 = $1 AND group_id = $2)";
+const DETACH_SQL: &str = "SELECT archive.detach_meme($1)";
+const HANDLED_SQL: &str = "UPDATE archive.meme_reports SET handled_at = now() WHERE handled_at IS NULL AND sha256 IN (SELECT sha256 FROM archive.memes WHERE group_id = $1)";
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    /// reported（預設：有待處理檢舉）、flagged（AI 覺得有疑慮）、shown（牆上的）、hidden（已拿掉）
+    status: Option<String>,
+    offset: Option<i64>,
+}
+
+pub async fn list(State(state): State<AppState>, me: Admin, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+    me.require(Role::Observer)?;
+    let status = q.status.unwrap_or_else(|| "reported".into());
+    if !matches!(status.as_str(), "reported" | "flagged" | "shown" | "hidden") {
+        return Err(ApiError::BadRequest("狀態錯誤"));
+    }
+    let items: Vec<Value> = sqlx::query(LIST_SQL)
     .bind(&status)
     .bind(q.offset.unwrap_or(0).clamp(0, 100_000))
     .fetch_all(&state.pool)
@@ -71,7 +81,7 @@ pub async fn list(State(state): State<AppState>, me: Admin, Query(q): Query<List
         "url": r.get::<Option<String>, _>("url"), "article_ids": r.get::<Option<Vec<i64>>, _>("used").unwrap_or_default(),
     }))
     .collect();
-    let open: i64 = sqlx::query_scalar("SELECT count(DISTINCT m.group_id) FROM archive.meme_reports r JOIN archive.memes m ON m.sha256 = r.sha256 WHERE r.handled_at IS NULL").fetch_one(&state.pool).await?;
+    let open: i64 = sqlx::query_scalar(OPEN_SQL).fetch_one(&state.pool).await?;
     Ok(Json(json!({ "items": items, "open": open })))
 }
 
@@ -97,21 +107,21 @@ pub async fn decide(State(state): State<AppState>, me: Admin, Path(id): Path<i32
         return Err(ApiError::BadRequest("附註最多 500 字"));
     }
     let mut tx = state.pool.begin().await?;
-    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM archive.meme_groups WHERE id = $1 AND merged_into IS NULL)").bind(id).fetch_one(&mut *tx).await? {
+    if !sqlx::query_scalar::<_, bool>(EXISTS_SQL).bind(id).fetch_one(&mut *tx).await? {
         return Err(ApiError::NotFound);
     }
     let mut detail = json!({ "note": note });
     match req.action.as_str() {
         "hide" => {
-            sqlx::query("INSERT INTO archive.meme_hidden (sha256, hidden_by, note) SELECT sha256, $2, $3 FROM archive.memes WHERE group_id = $1 ON CONFLICT DO NOTHING")
+            sqlx::query(HIDE_SQL)
                 .bind(id).bind(me.id).bind(note).execute(&mut *tx).await?;
         }
         "show" => {
-            sqlx::query("DELETE FROM archive.meme_hidden WHERE sha256 IN (SELECT sha256 FROM archive.memes WHERE group_id = $1)").bind(id).execute(&mut *tx).await?;
+            sqlx::query(SHOW_SQL).bind(id).execute(&mut *tx).await?;
         }
         "dismiss" => {}
         "clear" => {
-            sqlx::query("UPDATE archive.meme_groups SET flag = 'none' WHERE id = $1").bind(id).execute(&mut *tx).await?;
+            sqlx::query(CLEAR_SQL).bind(id).execute(&mut *tx).await?;
         }
         "edit" => {
             let title = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).ok_or(ApiError::BadRequest("標題不能空白"))?;
@@ -120,21 +130,21 @@ pub async fn decide(State(state): State<AppState>, me: Admin, Path(id): Path<i32
                 return Err(ApiError::BadRequest("標題最多 60 字、文字最多 1000 字"));
             }
             // 記成讀過：之後 AI 不會再蓋掉
-            sqlx::query("UPDATE archive.meme_groups SET title = $2, ocr_text = $3, read_at = coalesce(read_at, now()), read_frames = true WHERE id = $1")
+            sqlx::query(EDIT_SQL)
                 .bind(id).bind(title).bind(text).execute(&mut *tx).await?;
             detail = json!({ "title": title });
         }
         "detach" => {
             let sha = sha_of(req.sha.as_deref().unwrap_or(""))?;
-            let mine: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM archive.memes WHERE sha256 = $1 AND group_id = $2)").bind(&sha).bind(id).fetch_one(&mut *tx).await?;
-            let to: Option<i32> = if mine { sqlx::query_scalar("SELECT archive.detach_meme($1)").bind(&sha).fetch_one(&mut *tx).await? } else { None };
+            let mine: bool = sqlx::query_scalar(MINE_SQL).bind(&sha).bind(id).fetch_one(&mut *tx).await?;
+            let to: Option<i32> = if mine { sqlx::query_scalar(DETACH_SQL).bind(&sha).fetch_one(&mut *tx).await? } else { None };
             let Some(to) = to else { return Err(ApiError::BadRequest("這張圖不能拆")) };
             detail = json!({ "to": to });
         }
         _ => return Err(ApiError::BadRequest("操作錯誤")),
     }
     if matches!(req.action.as_str(), "hide" | "show" | "dismiss") {
-        sqlx::query("UPDATE archive.meme_reports SET handled_at = now() WHERE handled_at IS NULL AND sha256 IN (SELECT sha256 FROM archive.memes WHERE group_id = $1)")
+        sqlx::query(HANDLED_SQL)
             .bind(id).execute(&mut *tx).await?;
     }
     audit::log(&mut *tx, &me.actor(), &format!("meme_{}", req.action), Some("meme"), Some(id.to_string()), detail).await?;
@@ -154,4 +164,36 @@ pub async fn thumb(me: Admin, Path(id): Path<String>) -> ApiResult<Response> {
     let mut res = b.into_response();
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 後台梗圖頁用到的每一句 SQL，都以 pintt_admin 的身分跑一次。
+    /// 0101–0103 加了 archive.image_thumbs 的 JOIN 卻沒給讀取權限，正式站整頁「內部錯誤」；這個測試就是防這個。
+    #[tokio::test]
+    async fn every_meme_query_runs_as_the_admin_role() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("PINTT_TEST_DB") else { return Ok(()) };
+        assert!(url.contains("@127.0.0.1:") || url.contains("@localhost:"));
+        let pool = sqlx::PgPool::connect(&url).await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT 1 FROM meta.test_database").execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL ROLE pintt_admin").execute(&mut *tx).await?;
+        for status in ["reported", "flagged", "shown", "hidden"] {
+            sqlx::query(LIST_SQL).bind(status).bind(0i64).fetch_all(&mut *tx).await.map_err(|e| anyhow::anyhow!("列表（{status}）：{e}"))?;
+        }
+        let sha = vec![7u8; 32];
+        sqlx::query_scalar::<_, i64>(OPEN_SQL).fetch_one(&mut *tx).await?;
+        sqlx::query_scalar::<_, bool>(EXISTS_SQL).bind(-1).fetch_one(&mut *tx).await?;
+        sqlx::query(HIDE_SQL).bind(-1).bind(None::<i32>).bind(None::<&str>).execute(&mut *tx).await?;
+        sqlx::query(SHOW_SQL).bind(-1).execute(&mut *tx).await?;
+        sqlx::query(CLEAR_SQL).bind(-1).execute(&mut *tx).await?;
+        sqlx::query(EDIT_SQL).bind(-1).bind("標題").bind("文字").execute(&mut *tx).await?;
+        sqlx::query_scalar::<_, bool>(MINE_SQL).bind(&sha).bind(-1).fetch_one(&mut *tx).await?;
+        sqlx::query_scalar::<_, Option<i32>>(DETACH_SQL).bind(&sha).fetch_one(&mut *tx).await?;
+        sqlx::query(HANDLED_SQL).bind(-1).execute(&mut *tx).await?;
+        tx.rollback().await?;
+        Ok(())
+    }
 }

@@ -1,6 +1,6 @@
-// 收藏按鈕（只有登入的會員看得到）
+// 收藏按鈕。沒登入存在這個瀏覽器，登入後存在帳戶（見 lib/bookmarks.ts）
 import { useState } from "react";
-import { useBookmark, useMemeBookmark } from "@/lib/bookmarks";
+import { useBookmark, useLinkBookmark, useMemeBookmark } from "@/lib/bookmarks";
 
 type Props = { id: number; className?: string };
 
@@ -10,6 +10,10 @@ export default function Bookmark(p: Props) {
 /** 收藏梗圖（id 是梗圖頁編號） */
 export function MemeBookmark(p: Props) {
   return <Button {...p} {...useMemeBookmark(p.id)} what="收藏這張梗圖" />;
+}
+/** 收藏連結（id 是連結編號） */
+export function LinkBookmark(p: Props) {
+  return <Button {...p} {...useLinkBookmark(p.id)} what="收藏這個連結" />;
 }
 
 function Button({ className, show, on, toggle, what }: Props & ReturnType<typeof useBookmark> & { what: string }) {

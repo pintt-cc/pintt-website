@@ -610,3 +610,28 @@ async fn list_counts_wake_the_right_articles() {
     assert_eq!(woken().await, ["001", "002", "003", "004", "007"]);
     assert_eq!(db::sweep_boards(&k.pool, 72).await.unwrap().iter().map(|x| x.name.clone()).collect::<Vec<_>>(), ["Wake"]);
 }
+
+/// 全面掃描一次叫醒幾千篇舊文時，一天內的文章要先複查（不然正在熱的文章推文數停在 0）
+#[tokio::test]
+async fn fresh_articles_are_claimed_before_an_older_backlog() {
+    let Some(k) = kit().await else { return };
+    let b = board(&k, "ClaimOrder", None).await;
+    // (代號, 幾小時前發的, 到期多久了（分鐘）, 擷取過了嗎)
+    let rows = [("M.1700000101.A.001", 100, 180, true), ("M.1700000102.A.002", 80, 120, true), ("M.1700000103.A.003", 2, 5, true), ("M.1700000104.A.004", 0, 1, false)];
+    for (pid, age, due, captured) in rows {
+        sqlx::query(
+            "INSERT INTO archive.articles (board_id, ptt_id, index_title, index_author, posted_ts, state, captured_at, next_check_at)
+             VALUES ($1, $2, $$t$$, $$a$$, now() - make_interval(hours => $3), $$watching$$, CASE WHEN $5 THEN now() END, now() - make_interval(mins => $4))",
+        )
+        .bind(b).bind(pid).bind(age).bind(due).bind(captured)
+        .execute(&k.owner).await.unwrap();
+    }
+    let mut order = Vec::new();
+    // 同一個測試資料庫裡可能有別的測試留下的到期文章：領到四篇自己的為止
+    for _ in 0..500 {
+        if order.len() == 4 { break; }
+        let jobs = db::claim_due(&k.pool, 1).await.unwrap();
+        order.extend(jobs.into_iter().filter(|j| j.board == "ClaimOrder").map(|j| j.ptt_id[j.ptt_id.len() - 3..].to_owned()));
+    }
+    assert_eq!(order, ["004", "003", "001", "002"]);
+}

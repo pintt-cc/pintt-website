@@ -88,6 +88,8 @@ struct Link {
     version: i64,
     /// 新的在前
     shares: Vec<Share>,
+    /// 併成這一張的所有連結編號（含自己，小到大）；沒有併過就只有自己
+    members: Vec<i64>,
 }
 
 impl Link {
@@ -132,6 +134,7 @@ fn gather(rows: &[sqlx::postgres::PgRow], skip: &HashSet<i64>) -> Vec<Link> {
                 h: r.get("image_h"),
                 version: r.get::<Option<DateTime<Utc>>, _>("fetched_at").map(|t| t.timestamp()).unwrap_or(0),
                 shares: Vec::new(),
+                members: vec![id],
             });
         }
         let link = by_id.get_mut(&id).expect("inserted above");
@@ -152,7 +155,80 @@ fn gather(rows: &[sqlx::postgres::PgRow], skip: &HashSet<i64>) -> Vec<Link> {
             arrow: r.get("push_arrow"),
         });
     }
-    order.into_iter().filter_map(|id| by_id.remove(&id)).collect()
+    merge(order.into_iter().filter_map(|id| by_id.remove(&id)).collect())
+}
+
+/// 看起來一模一樣的連結併成一張：同一篇文章裡貼了好幾個網址、預覽卻完全相同（同網站、同標題、同說明、同一張圖），
+/// 例如同一個網站的好幾張卡片頁。只看預覽相同不併：「Login • Instagram」這種標題底下是成千上萬個不相干的網址，
+/// 所以還要「至少在同一篇文章裡一起出現過」。A、B 同文，B、C 同文，三個就是同一張。
+/// 留下編號最小的那個當代表（編號不會變，連結頁的網址才穩定），文章是全部的聯集。
+fn merge(links: Vec<Link>) -> Vec<Link> {
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let sig = |l: &Link| (host(&l.url), l.title.clone(), l.description.clone(), l.image_url.clone(), l.hosted);
+    let sigs: Vec<_> = links.iter().map(sig).collect();
+    let mut parent: Vec<usize> = (0..links.len()).collect();
+    // （文章、預覽長相）相同的第一個連結：之後遇到的都跟它併
+    let mut seen: HashMap<(i64, usize), usize> = HashMap::new();
+    let mut sig_no: HashMap<&(String, String, Option<String>, Option<String>, bool), usize> = HashMap::new();
+    for (i, l) in links.iter().enumerate() {
+        let n = sig_no.len();
+        let k = *sig_no.entry(&sigs[i]).or_insert(n);
+        for s in &l.shares {
+            match seen.entry((s.article_id, k)) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let (a, b) = (find(&mut parent, *e.get()), find(&mut parent, i));
+                    if a != b {
+                        parent[a.max(b)] = a.min(b);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(i);
+                }
+            }
+        }
+    }
+    if (0..links.len()).all(|i| parent[i] == i) {
+        return links;
+    }
+    let roots: Vec<usize> = (0..links.len()).map(|i| find(&mut parent, i)).collect();
+    let mut slots: Vec<Option<Link>> = links.into_iter().map(Some).collect();
+    // 每一組的位置：照第一個成員出現的順序
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut at: HashMap<usize, usize> = HashMap::new();
+    for (i, r) in roots.iter().enumerate() {
+        let n = groups.len();
+        let g = *at.entry(*r).or_insert(n);
+        if g == n {
+            groups.push(Vec::new());
+        }
+        groups[g].push(i);
+    }
+    groups
+        .into_iter()
+        .map(|g| {
+            let mut all: Vec<Link> = g.into_iter().filter_map(|i| slots[i].take()).collect();
+            all.sort_by_key(|l| l.id);
+            let mut it = all.into_iter();
+            let mut keep = it.next().expect("group has a member");
+            for l in it {
+                keep.members.extend(l.members);
+                for s in l.shares {
+                    if !keep.shares.iter().any(|x| x.article_id == s.article_id) {
+                        keep.shares.push(s);
+                    }
+                }
+            }
+            keep.members.sort_unstable();
+            keep.shares.sort_by_key(|s| (std::cmp::Reverse(s.at), std::cmp::Reverse(s.article_id)));
+            keep
+        })
+        .collect()
 }
 
 /// 連結與貼它的文章：排行和連結頁查同樣的欄位，只有條件不同（SQL 要是寫死的字串，所以用巨集接起來）
@@ -315,14 +391,20 @@ pub async fn page(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResu
     if !s.bool("links.preview_enabled") || id < 1 {
         return Err(missing);
     }
-    let rows = sqlx::query(link_sql!("p.id = $1 AND ($2::timestamptz IS NULL OR a.posted_ts >= $2) ORDER BY a.posted_ts DESC, a.id DESC LIMIT 500"))
-    .bind(id)
+    let all = load(&state).await?;
+    // 和別的連結併成一張的：代表以外的編號轉到代表那一頁
+    let ids = match all.iter().find(|l| l.members.len() > 1 && l.members.contains(&id)) {
+        Some(l) if l.id != id => return Ok(Json(json!({ "moved": l.id }))),
+        Some(l) => l.members.clone(),
+        None => vec![id],
+    };
+    let rows = sqlx::query(link_sql!("p.id = ANY($1) AND ($2::timestamptz IS NULL OR a.posted_ts >= $2) ORDER BY a.posted_ts DESC, a.id DESC LIMIT 500"))
+    .bind(&ids)
     .bind(crate::public_cutoff(&s))
     .fetch_all(&state.pool)
     .await?;
-    let Some(l) = gather(&rows, &HashSet::new()).into_iter().next() else { return Err(missing) };
+    let Some(l) = gather(&rows, &HashSet::new()).into_iter().find(|l| l.members.contains(&id)) else { return Err(missing) };
     let shares: Vec<&Share> = l.shares.iter().collect();
-    let all = load(&state).await?;
     let mut v = item(&l, &shares, PAGE_ARTICLES);
     v["host"] = json!(host(&l.url));
     Ok(Json(json!({
@@ -330,6 +412,28 @@ pub async fn page(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResu
         "related": related(&all, &l).iter().map(|x| item(x, &x.shares.iter().collect::<Vec<_>>(), 0)).collect::<Vec<_>>(),
         "nav_boards": crate::nav_boards(&state, &s, crate::public_cutoff(&s)).await?,
     })))
+}
+
+/// 收藏清單用：一批連結編號目前的卡片（照 ids 的順序；已經看不到的是 None）。併進別張的回代表那一張。
+pub async fn cards(state: &AppState, ids: &[i64]) -> ApiResult<Vec<Option<Value>>> {
+    let s = state.live.get();
+    if ids.is_empty() || !s.bool("links.preview_enabled") {
+        return Ok(ids.iter().map(|_| None).collect());
+    }
+    let all = load(state).await?;
+    let mut want: Vec<i64> = ids.to_vec();
+    for l in all.iter().filter(|l| l.members.len() > 1 && l.members.iter().any(|m| ids.contains(m))) {
+        want.extend(&l.members);
+    }
+    want.sort_unstable();
+    want.dedup();
+    let rows = sqlx::query(link_sql!("p.id = ANY($1) AND ($2::timestamptz IS NULL OR a.posted_ts >= $2) ORDER BY a.posted_ts DESC, a.id DESC LIMIT 20000"))
+    .bind(&want)
+    .bind(crate::public_cutoff(&s))
+    .fetch_all(&state.pool)
+    .await?;
+    let found = gather(&rows, &HashSet::new());
+    Ok(ids.iter().map(|id| found.iter().find(|l| l.members.contains(id)).map(|l| item(l, &l.shares.iter().collect::<Vec<_>>(), 0))).collect())
 }
 
 /// sitemap 用：可以收錄的連結頁（最近兩個月裡至少 INDEX_MIN_ARTICLES 篇文章貼過的；常駐連結也算，它們的頁面一樣有內容）
@@ -353,7 +457,7 @@ mod tests {
 
     fn link(id: i64, mut shares: Vec<Share>) -> Link {
         shares.sort_by_key(|s| std::cmp::Reverse(s.at));
-        Link { id, url: format!("https://example.com/{id}"), title: "t".into(), description: None, site: None, hosted: false, image_url: None, w: None, h: None, version: 0, shares }
+        Link { id, url: format!("https://example.com/{id}"), title: format!("t{id}"), description: None, site: None, hosted: false, image_url: None, w: None, h: None, version: 0, shares, members: vec![id] }
     }
 
     #[test]
@@ -387,6 +491,32 @@ mod tests {
         assert_eq!(t("https://twitter.com/a/status/1", "某人 (@someone)", Some(" "), None), None);
         // 其他網站照舊
         assert_eq!(t("https://news.example.com/1", " 新聞標題 ", Some("說明"), Some("範例新聞")), Some(("新聞標題".into(), Some("範例新聞".into()), Some("說明".into()))));
+    }
+
+    #[test]
+    fn identical_previews_in_the_same_article_become_one_link() {
+        // 長得一樣：同網站、同標題、同說明、同一張圖
+        let same = |id: i64, arts: &[i64]| Link {
+            url: format!("https://cards.example.com/card/?card_id={id}"), title: "卡片一覽".into(), description: Some("官方卡片資料".into()),
+            image_url: Some("https://cards.example.com/og.png".into()), ..link(id, arts.iter().map(|a| share(*a, "C_Chat", 0, 40)).collect())
+        };
+        let ids = |v: &[Link]| v.iter().map(|l| (l.id, l.members.clone(), l.shares.iter().map(|s| s.article_id).collect::<HashSet<_>>())).collect::<Vec<_>>();
+        // 同一篇文章貼了三個：併成一張，文章只算一篇
+        let v = merge(vec![same(12, &[1]), same(11, &[1]), same(13, &[1])]);
+        assert_eq!(ids(&v), vec![(11, vec![11, 12, 13], HashSet::from([1]))], "代表是編號最小的");
+        assert_eq!(v[0].url, "https://cards.example.com/card/?card_id=11");
+        // 長得一樣但不在同一篇文章：不併（「Login • Instagram」底下是不相干的網址）
+        let v = merge(vec![same(21, &[1]), same(22, &[2])]);
+        assert_eq!(v.iter().map(|l| l.id).collect::<Vec<_>>(), vec![21, 22]);
+        assert!(v.iter().all(|l| l.members.len() == 1));
+        // 同一篇文章但長得不一樣：不併
+        let other = Link { title: "另一頁".into(), ..same(32, &[1]) };
+        assert_eq!(merge(vec![same(31, &[1]), other]).len(), 2);
+        // 連起來的：A、B 同文，B、C 同文，三個併成一張，文章是聯集
+        let v = merge(vec![same(41, &[1]), same(42, &[1, 2]), same(43, &[2]), same(44, &[9])]);
+        assert_eq!(ids(&v), vec![(41, vec![41, 42, 43], HashSet::from([1, 2])), (44, vec![44], HashSet::from([9]))]);
+        // 併過之後照新到舊排，排行才拿得到最近一次
+        assert!(v[0].shares.windows(2).all(|w| w[0].at >= w[1].at));
     }
 
     #[test]

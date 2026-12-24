@@ -27,6 +27,32 @@ export function MemeTile({ m, onOpen }: { m: Meme; onOpen?: () => void }) {
   const ref = useRef<HTMLImageElement>(null);
   // 伺服器端先排好的圖可能在接上事件之前就載入失敗
   useEffect(() => { const n = ref.current; if (n && n.complete && n.naturalWidth === 0 && n.currentSrc) setI((v) => v + 1); }, []);
+  // 動圖：先放靜態縮圖，快捲到的時候才換成原圖（會動）。原圖先在背景載好再換，讀不到就留著縮圖。
+  // 使用者要求減少動態效果、或開了省流量模式時不換。
+  const [live, setLive] = useState<string | null>(null);
+  useEffect(() => {
+    // 觀察整格（外層的連結）：裡面的圖讀不到換來源時會換成另一個元素
+    const el = ref.current?.parentElement;
+    if (!m.animated || !el || typeof IntersectionObserver === "undefined") return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || (navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
+    const full = imageCandidates(m.url);
+    let stop = false;
+    const tryLoad = (k: number) => {
+      if (stop || k >= full.length) return;
+      const im = new Image();
+      im.referrerPolicy = imgReferrer(full[k]);
+      im.onload = () => { if (!stop) setLive(full[k]); };
+      im.onerror = () => tryLoad(k + 1);
+      im.src = full[k];
+    };
+    const io = new IntersectionObserver((es) => {
+      if (!es.some((e) => e.isIntersecting)) return;
+      io.disconnect();
+      tryLoad(0);
+    }, { rootMargin: "300px 0px" });
+    io.observe(el);
+    return () => { stop = true; io.disconnect(); };
+  }, [m.animated, m.url]);
   const ratio = Math.min(1.8, Math.max(0.45, m.height / Math.max(1, m.width)));
   const click = (e: MouseEvent) => {
     if (!onOpen || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
@@ -35,7 +61,10 @@ export function MemeTile({ m, onOpen }: { m: Meme; onOpen?: () => void }) {
   };
   return (
     <Link href={memeHref(m.page)} prefetch={false} className="meme" style={{ gridRowEnd: `span ${Math.round(ratio * 40) + 2}` }} onClick={click} title={m.title || undefined}>
-      {i >= srcs.length ? <span className="meme-x">圖床暫時讀不到</span> : (
+      {live ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={live} alt={memeAlt(m)} decoding="async" referrerPolicy={imgReferrer(live)} data-live="1" onError={() => setLive(null)} />
+      ) : i >= srcs.length ? <span className="meme-x">圖床暫時讀不到</span> : (
         // eslint-disable-next-line @next/next/no-img-element
         <img ref={ref} key={srcs[i]} src={srcs[i]} alt={memeAlt(m)} loading="lazy" decoding="async" referrerPolicy={imgReferrer(srcs[i])} onError={() => setI(i + 1)} />
       )}

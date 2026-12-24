@@ -4,17 +4,18 @@
 // - 有梗圖頁的圖先顯示梗圖視窗（圖＋出處），再點圖才是放大檢視
 // - 「原圖」連到圖床頁面（新分頁）
 // 用法：openLightbox([{ src, href }], index)；<LightboxHost /> 放在 Layout 裡（全站一個）。
+// 從彈出視窗（<dialog>）裡開：視窗先收起來，第三個參數 onClose 在關掉檢視時把它開回來（見 LinkView）。
 import { imgReferrer } from "@/lib/format";
 import type { Meme } from "@/lib/types";
 import MemeDialog from "./MemeView";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 export type LbImage = { src: string; href: string; noReferrer?: boolean; /** 梗圖頁編號 */ meme?: number; data?: Meme };
-type Req = { images: LbImage[]; index: number };
+type Req = { images: LbImage[]; index: number; /** 關掉檢視之後要做的事（例如把原本的視窗開回來） */ onClose?: () => void };
 
 let listener: ((r: Req) => void) | null = null;
-export function openLightbox(images: LbImage[], index = 0) {
-  if (images.length) listener?.({ images, index: Math.max(0, Math.min(index, images.length - 1)) });
+export function openLightbox(images: LbImage[], index = 0, onClose?: () => void) {
+  if (images.length) listener?.({ images, index: Math.max(0, Math.min(index, images.length - 1)), onClose });
 }
 
 const MIN = 1, MAX = 6;
@@ -35,13 +36,17 @@ export default function LightboxHost() {
   const opener = useRef<Element | null>(null);
 
   useEffect(() => {
-    listener = (r) => { opener.current = document.activeElement; setReq(r); setI(r.index); setZoom(null); };
+    listener = (r) => { opener.current = document.activeElement; after.current = r.onClose; setReq(r); setI(r.index); setZoom(null); };
     return () => { listener = null; };
   }, []);
   const reset = () => { setZ(1); setPos({ x: 0, y: 0 }); };
+  const after = useRef<(() => void) | undefined>(undefined);
   const close = useCallback(() => {
     setReq(null); reset();
     (opener.current as HTMLElement | null)?.focus?.();
+    const f = after.current;
+    after.current = undefined;
+    f?.();
   }, []);
   const n = req?.images.length ?? 0;
   const go = useCallback((d: number) => { if (n > 1) { setI((v) => (v + d + n) % n); setZoom(null); reset(); } }, [n]);
@@ -71,7 +76,7 @@ export default function LightboxHost() {
         items[next].focus();
         return;
       }
-      if (e.key === "Escape") close();
+      if (e.key === "Escape") { e.preventDefault(); close(); }
       else if (e.key === "ArrowLeft") go(-1);
       else if (e.key === "ArrowRight") go(1);
       else if (e.key === "+" || e.key === "=") setZ((v) => clamp(v * 1.5, MIN, MAX));

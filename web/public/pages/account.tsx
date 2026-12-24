@@ -31,7 +31,7 @@ export default function Account() {
       {err && <p className="error">{err}</p>}
 
       <h2>收藏</h2>
-      <p><a href="/bookmarks" className="btn">查看收藏的文章{bms !== null && ` · ${num(bms.length)} 篇`} ›</a>{" "}<a href="/bookmarks?tab=memes" className="btn">查看收藏的梗圖 ›</a></p>
+      <p><a href="/bookmarks" className="btn">查看收藏的文章{bms !== null && ` · ${num(bms.length)} 篇`} ›</a>{" "}<a href="/bookmarks?tab=memes" className="btn">查看收藏的梗圖 ›</a>{" "}<a href="/bookmarks?tab=links" className="btn">查看收藏的連結 ›</a></p>
 
       <h2>可以瀏覽的內容</h2>
       <ul className="perm-list">

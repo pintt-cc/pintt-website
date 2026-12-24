@@ -53,7 +53,10 @@ export function forgetMe() {
   memo.clear();
   lastMe = undefined;
   meLoading = null;
+  forgetListeners.forEach((f) => f());
 }
+/** 登入狀態改變時要跟著重來的（收藏：登入前存在瀏覽器，登入後存在帳戶） */
+export const forgetListeners = new Set<() => void>();
 const memo = new Map<string, { t: number; v: unknown }>();
 /** 最近（maxAge 毫秒內）取過的結果 */
 function cached<T>(key: string, maxAge = 10 * 60_000): T | undefined {
