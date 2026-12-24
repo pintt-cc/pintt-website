@@ -1,0 +1,8 @@
+// RSS（site）；內容見 lib/rss.ts
+import { rssProps } from "@/lib/rss";
+
+export const getServerSideProps = rssProps("site");
+
+export default function Rss() {
+  return null;
+}

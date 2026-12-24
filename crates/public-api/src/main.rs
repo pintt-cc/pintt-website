@@ -6,7 +6,10 @@
 
 mod counts;
 mod limiter;
+mod feeds;
+mod links;
 mod memes;
+mod ranks;
 
 use anyhow::{bail, Context, Result};
 use axum::extract::{Path, Query, Request, State};
@@ -446,6 +449,8 @@ fn site_info(s: &Settings) -> Value {
         "indexable": s.bool("site.indexable"),
         // 梗圖牆有開才顯示入口
         "memes": s.bool("memes.enabled"),
+        // 轉貼排行用連結預覽的資料，預覽關掉就沒有
+        "links": s.bool("links.preview_enabled"),
         // 正式網址（robots.txt、sitemap 用；不用請求帶來的 Host，避免被偽造）
         "base_url": s.text("member.base_url"),
         "version": env!("CARGO_PKG_VERSION"),
@@ -1639,8 +1644,12 @@ async fn refresh_sitemap(state: &AppState, public_days: i64, cutoff: Option<Date
 
 async fn build_sitemap(state: &AppState, cutoff: Option<DateTime<Utc>>) -> ApiResult<Arc<Value>> {
     let articles: Vec<Value> = sqlx::query(
-        "SELECT board, ptt_id, coalesce(last_fetched_at, posted_ts) AS t FROM pub.indexable_articles
-          WHERE ($1::timestamptz IS NULL OR posted_ts >= $1) ORDER BY posted_ts DESC LIMIT 200000",
+        // lastmod 也算進「鄉民怎麼說」加上去的時間：那是頁面內容真的變了。
+        // 2026-12-24 的 Search Console 匯出：539 篇「已檢索－尚未建立索引」的文章都是加摘要之前抓的，
+        // 而 sitemap 上的日期還停在當時，Google 看不出頁面改過、不回來重抓。
+        "SELECT a.board, a.ptt_id, greatest(coalesce(a.last_fetched_at, a.posted_ts), d.created_at) AS t
+           FROM pub.indexable_articles a LEFT JOIN pub.push_digests d ON d.article_id = a.id
+          WHERE ($1::timestamptz IS NULL OR a.posted_ts >= $1) ORDER BY a.posted_ts DESC LIMIT 200000",
     )
     .bind(cutoff)
     .fetch_all(&state.pool)
@@ -1738,7 +1747,7 @@ async fn build_sitemap(state: &AppState, cutoff: Option<DateTime<Utc>>) -> ApiRe
     .collect();
     let v = Arc::new(json!({ "indexable": true, "articles": articles, "boards": boards, "trend_boards": trend_boards,
         "days": days, "periods": periods, "cats": cats, "topics": topic_words, "threads": threads,
-        "memes": state.live.get().bool("memes.enabled"), "meme_pages": memes::indexable(state).await? }));
+        "memes": state.live.get().bool("memes.enabled"), "links": state.live.get().bool("links.preview_enabled"), "board_stats": ranks::indexable_boards(state).await?, "meme_pages": memes::indexable(state).await? }));
     Ok(v)
 }
 
@@ -1859,6 +1868,11 @@ async fn main() -> Result<()> {
         .route("/api/lp/{id}", get(preview_image))
         .route("/api/th/{name}", get(card_thumb))
         .route("/api/nav", post(nav))
+        .route("/api/links", get(links::list))
+        .route("/api/fastest", get(ranks::fastest))
+        .route("/api/board-stats/{board}", get(ranks::board_stats))
+        .route("/api/card/{board}/{pid}", get(feeds::card))
+        .route("/api/feed", get(feeds::feed))
         .route("/api/memes", get(memes::list))
         .route("/api/meme/{id}", get(memes::page))
         .route("/api/memes/{id}/report", post(memes::report))

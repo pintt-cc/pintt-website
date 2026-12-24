@@ -141,9 +141,43 @@ pub async fn overview(State(state): State<AppState>, me: Admin) -> ApiResult<Jso
         "recycled": t.get::<i64, _>("recycled"), "deleted": t.get::<i64, _>("deleted"),
     });
 
+    // 補舊文各階段（0100）：小板、大板列表、四級推文數、最後才補的看板。剩餘篇數 = 列表頁碼 n（從最舊算起的篇數）
+    let (small_max, last) = {
+        let s = state.live.get();
+        let last: Vec<String> = s.text("backfill.last_boards").split([',', '，', ' ', '\n']).map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()).collect();
+        (s.int("backfill.small_board_max") as i32, last)
+    };
+    let t = sqlx::query(
+        r"WITH x AS (
+            SELECT bb.*, CASE WHEN lower(b.name) = ANY($2) THEN 'last'
+                              WHEN bb.next_page <= $1 AND bb.stage2_start_page IS NULL THEN 'small' ELSE 'big' END AS c
+              FROM archive.backfill_boards bb JOIN archive.boards b ON b.id = bb.board_id)
+          SELECT count(*) AS boards, count(*) FILTER (WHERE done_at IS NOT NULL) AS boards_done,
+                 count(*) FILTER (WHERE done_at IS NULL AND c = 'small') AS small_boards,
+                 coalesce(sum(next_page) FILTER (WHERE done_at IS NULL AND c = 'small'), 0) AS small_left,
+                 count(*) FILTER (WHERE list_done_at IS NULL AND done_at IS NULL AND c = 'big') AS big_boards,
+                 coalesce(sum(next_page) FILTER (WHERE list_done_at IS NULL AND done_at IS NULL AND c = 'big'), 0) AS big_left,
+                 count(*) FILTER (WHERE done_at IS NULL AND c = 'last') AS last_boards,
+                 coalesce(sum(next_page) FILTER (WHERE done_at IS NULL AND c = 'last'), 0) AS last_left,
+                 ARRAY[coalesce(sum(tier_found[1]), 0), coalesce(sum(tier_found[2]), 0), coalesce(sum(tier_found[3]), 0), coalesce(sum(tier_found[4]), 0)] AS found,
+                 ARRAY[coalesce(sum(tier_queued[1]), 0), coalesce(sum(tier_queued[2]), 0), coalesce(sum(tier_queued[3]), 0), coalesce(sum(tier_queued[4]), 0)] AS queued
+            FROM x",
+    )
+    .bind(small_max)
+    .bind(&last)
+    .fetch_one(p)
+    .await?;
+    let n = |k: &str| t.get::<i64, _>(k);
+    let backfill_stages = json!({
+        "boards": n("boards"), "boards_done": n("boards_done"),
+        "small": [n("small_boards"), n("small_left")], "big": [n("big_boards"), n("big_left")], "last": [n("last_boards"), n("last_left")],
+        "found": t.get::<Vec<i64>, _>("found"), "queued": t.get::<Vec<i64>, _>("queued"),
+    });
+
     Ok(Json(json!({
         "generated_at": Utc::now(),
         "backfill": backfill,
+        "backfill_stages": backfill_stages,
         "backfill_totals": backfill_totals,
         "traffic": traffic,
         "visitors": visitors,

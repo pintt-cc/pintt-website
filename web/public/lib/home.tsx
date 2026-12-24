@@ -117,6 +117,7 @@ export default function HomePage(p: Props) {
   return (
     <Layout title={`${heading} · PinTT`} bbs={p.bbs} site={data.site} boards={data.boards} activeBoard={board} ticker={data.ticker}
             jsonLd={homeLd.length > 0 ? homeLd : undefined}
+            rss={board ? { href: `/b/${board}/rss.xml`, title: `PinTT ${boardTitle}板熱門文章` } : undefined}
             noindex={variant || (data.items.length === 0 && (Boolean(board) || page > 1))}
             meta={{ path: link({ page }), description: boardTitle ? (view === "all" ? `PTT ${boardTitle}板（${board}）全部文章列表，第 ${page} 頁：推噓統計、內文預覽。與 PTT 官方無關。` : `PTT ${boardTitle}板（${board}）近期熱門文章整理：熱度曲線、推噓統計、推文整理。與 PTT 官方無關。`) : undefined }}>
       <div className="wrap layout">
@@ -131,6 +132,7 @@ export default function HomePage(p: Props) {
                   {/* 切換時保留排序與時間範圍（「不限時間」只有全部文章有） */}
                   <Link href={`/b/${board}`} className={view === "hot" ? "on" : ""}>熱門</Link>
                   <Link href={`/b/${board}/all?${new URLSearchParams({ ...(range !== "all" && range !== "today" ? { range } : {}), ...(sort === "hot" ? { sort } : {}) })}`.replace(/\?$/, "")} className={view === "all" ? "on" : ""}>全部</Link>
+                  <Link href={`/b/${board}/stats`}>數據</Link>
                 </nav>
               )}
               <Dropdown label="排序" value={sort} options={[
@@ -165,6 +167,15 @@ export default function HomePage(p: Props) {
           )}
           {(data.trending_topics?.length ?? 0) > 0 && <TrendingPanel topics={data.trending_topics!} />}
           {board && (data.categories?.length ?? 0) > 0 && <CatsPanel board={board} boardTitle={boardTitle} cats={data.categories!} />}
+          <section className="panel ranks">
+            <h2>排行榜</h2>
+            <div className="chips-row">
+              <Link href="/fastest" className="chip">最快爆文</Link>
+              {data.site.links && <Link href="/links" className="chip">轉貼排行</Link>}
+              {data.site.memes && <Link href="/memes" className="chip">梗圖牆</Link>}
+              {board && <Link href={`/b/${board}/stats`} className="chip">{boardTitle}板數據</Link>}
+            </div>
+          </section>
           <DaysPanel board={board} boardTitle={boardTitle} from={p.today} />
           <section className="panel">
             <h2>是你的文章或推文？</h2>

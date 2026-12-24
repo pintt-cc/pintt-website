@@ -1672,7 +1672,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "diffy",
- "fastrand",
+ "flate2",
  "hex",
  "pintt-common",
  "regex",

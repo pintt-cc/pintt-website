@@ -32,7 +32,7 @@ export default function Dashboard() {
 
       <Traffic rows={s.traffic ?? []} visitors={s.visitors ?? []} />
 
-      {(s.backfill ?? []).length > 0 && <Backfill rows={s.backfill} totals={s.backfill_totals} />}
+      {(s.backfill ?? []).length > 0 && <Backfill rows={s.backfill} totals={s.backfill_totals} stages={s.backfill_stages} />}
 
       <h3>看板</h3>
       <table>
@@ -128,7 +128,29 @@ function Traffic({ rows, visitors }: { rows: [string, string, string, number][];
   );
 }
 
-function Backfill({ rows, totals }: { rows: any[]; totals?: any }) {
+function BackfillStages({ s }: { s: any }) {
+  const f = (n: number) => n.toLocaleString();
+  const tier = (i: number) => `已找到 ${f(s.found[i])} 篇，已排入 ${f(s.queued[i])} 篇`;
+  const left = ([boards, articles]: number[]) => boards ? `剩 ${f(boards)} 個看板、最多 ${f(articles)} 篇` : "完成";
+  return (
+    <>
+      <p className="muted small">看板 {f(s.boards)} 個，已補完 {f(s.boards_done)} 個。大板的列表只翻一次：{left(s.big)}還沒翻。</p>
+      <table>
+        <thead><tr><th>階段</th><th>範圍</th><th>進度</th></tr></thead>
+        <tbody>
+          <tr><td>1</td><td>小板全部</td><td>{left(s.small)}</td></tr>
+          <tr><td>2</td><td>大板 50 推以上</td><td>{tier(0)}</td></tr>
+          <tr><td>3</td><td>大板 30～49 推</td><td>{tier(1)}</td></tr>
+          <tr><td>4</td><td>大板 10～29 推</td><td>{tier(2)}</td></tr>
+          <tr><td>5</td><td>大板其餘</td><td>{tier(3)}</td></tr>
+          <tr><td>6</td><td>買賣、徵求類看板</td><td>{left(s.last)}</td></tr>
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+function Backfill({ rows, totals, stages }: { rows: any[]; totals?: any; stages?: any }) {
   const sum = (k: string) => rows.reduce((a, r) => a + (r[k] ?? 0), 0);
   return (
     <>
@@ -137,8 +159,9 @@ function Backfill({ rows, totals }: { rows: any[]; totals?: any }) {
         已補 {sum("done").toLocaleString()} 篇 · 待抓 {sum("pending").toLocaleString()} 篇 · 列表已讀 {sum("pages_read").toLocaleString()} 頁。
         {totals && <>來源 pttweb {totals.pttweb.toLocaleString()}、PTT {totals.ptt.toLocaleString()} 篇（PTT 上還在的在爬蟲空閒時從 PTT 抓，推文多的優先；已刪文、已回收的只能從 pttweb 抓）；
         推文不完整 {totals.partial.toLocaleString()} · 已回收（過期）{totals.recycled.toLocaleString()} · 已刪文 {totals.deleted.toLocaleString()}。</>}
-        設定在「網站設定 → 補舊文」。表格列出進度最多的 30 個看板。
+        設定在「網站設定 → 補舊文」。看板表格列出進度最多的 30 個。
       </p>
+      {stages && <BackfillStages s={stages} />}
       <table>
         <thead><tr><th>看板</th><th>列表進度</th><th>排入</th><th>已補</th><th>待抓</th><th>已不在 PTT</th><th>最後動作</th></tr></thead>
         <tbody>

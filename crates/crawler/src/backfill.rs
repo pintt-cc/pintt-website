@@ -14,6 +14,8 @@
 //!   不抓文章圖片與連結預覽的縮圖（imager 依 backfill_at 略過）；連結預覽的文字與縮網址照做。
 //! - 開站後才發的文章一律略過（平常的爬取已經抓過；搬到冷儲存的不能被當成新文章重抓，見 db::backfill_page）。
 //! - 補回的文章抓完後由備份服務整篇搬到冷儲存（archive.rs），伺服器上不留。
+//! - 分階段（backfill.staged，見 0100）：小板先全收；大板的列表只翻一次、整頁存在資料庫，再依推文數
+//!   50 以上 → 30～49 → 10～29 → 其餘的順序取出來排入；買賣、徵求類看板（backfill.last_boards）最後才補。
 //! - 資料庫超過 backfill.max_db_gb 就暫停。
 
 use std::collections::{HashSet, VecDeque};
@@ -48,7 +50,15 @@ pub async fn run(
     let mut ids_at: Option<Instant> = None;
     let mut size_at: Option<Instant> = None;
     let mut too_big = false;
+    let mut turn = 0u32;
     tokio::time::sleep(Duration::from_secs(30)).await;
+    // 存下來的列表不見了（列表那張表被清掉或損壞）：把受影響的看板改回重翻（見 db::rewind_lost_lists）。
+    // 只用網站資料備份還原不在這裡處理：那時文章也都不在了，要照 docs/architecture.md 手動把補舊文歸零
+    match db::rewind_lost_lists(&pool).await {
+        Ok(0) => {}
+        Ok(n) => warn!(boards = n, "補舊文：有看板存下來的列表不見了（還原過備份？），改回從開始存列表的那一頁重翻"),
+        Err(e) => warn!(error = %e, "補舊文：檢查存下來的列表失敗"),
+    }
     loop {
         let s = live.get();
         if !s.bool("backfill.enabled") {
@@ -82,7 +92,7 @@ pub async fn run(
             ids_at = Some(Instant::now());
         }
         let policy = schedule::Policy::from_settings(&s);
-        let did = match step(&pool, &web, &cipher, &policy, &ids, &s).await {
+        let did = match step(&pool, &web, &cipher, &policy, &ids, &s, &mut turn).await {
             Ok(d) => d,
             Err(e) => {
                 warn!(error = %e, "補舊文失敗");
@@ -97,10 +107,18 @@ pub async fn run(
     }
 }
 
-/// 推文數達這個門檻的文章，pttweb 多半會截斷推文：排給 PTT / moptt / ptt.best 抓完整版
-const PTT_NREC: i32 = 30;
+/// 推文數（推減噓）達這個門檻的文章，pttweb 幾乎都會截斷推文：排給 PTT / moptt / ptt.best 抓完整版。
+/// pttweb 的頁面放得下約 80 則：2026-12 量到 50 以上只有 5% 放得下，30～49 有一半、10～29 有 94%。
+/// 低於門檻的兩邊都可以抓，pttweb 抓到被截斷的再改排給 PTT
+const PTT_NREC: i32 = 50;
 /// 待補文章少於這個數，pttweb 才再讀列表（四來源並行時留足高推文緩衝）
 const SHARED_BUFFER: i64 = 5000;
+/// 翻大板列表時，每幾個請求留一個抓文章（只能從 pttweb 抓的、等 PTT 太久的）
+const ARTICLE_EVERY: u32 = 4;
+/// pttweb 沒事做時，提前取第 4 階段（10～29 推）以後的文章：PTT 專抓高推文，這些 pttweb 多半抓得到完整推文
+const IDLE_RANK: i16 = 4;
+/// 每一步最多從存下來的列表取幾頁（避免一次佔住太久；不夠的下一步再取）
+const RELEASE_PAGES: usize = 200;
 /// 單一外部來源（moptt / ptt.best）本機略過快取上限，避免對查無資料的文章重複空轉
 const MISS_CACHE_CAP: usize = 4096;
 
@@ -150,7 +168,7 @@ async fn check_db_limit(
     Ok(*too_big)
 }
 
-/// pttweb 的一步（一個請求）。回傳 false = 沒事可做。
+/// pttweb 的一步（最多一個請求）。回傳 false = 沒事可做。
 async fn step(
     pool: &sqlx::PgPool,
     web: &ptt::Client,
@@ -158,57 +176,123 @@ async fn step(
     policy: &schedule::Policy,
     ids: &[i16],
     s: &Settings,
+    turn: &mut u32,
 ) -> Result<bool> {
+    let small_max = s.int("backfill.small_board_max") as i32;
+    let last: Vec<String> = board_names(s.text("backfill.last_boards")).iter().map(|n| n.to_ascii_lowercase()).collect();
+    let staged = s.bool("backfill.staged");
+    let board = db::next_backfill_board(pool, ids, staged, small_max, &last).await?;
+    let storing = board.as_ref().is_some_and(|b| b.stage == db::BoardStage::Store);
+    let min_push = s.int("backfill.min_push") as i32;
+    // 待抓的不多就從存下來的列表補滿（小板還沒補完時不取，見 refill）
+    refill(pool, ids, staged, small_max, &last, min_push, false).await?;
+    let (shared, _) = db::backfill_pending(pool).await?;
+    // 翻大板列表：多數請求拿來翻頁，其餘照常抓文章
+    if storing {
+        *turn = turn.wrapping_add(1);
+        if !turn.is_multiple_of(ARTICLE_EVERY) {
+            return read_list(pool, web, board, min_push).await;
+        }
+    }
     for lane in [db::Lane::PttwebOnly, db::Lane::PttwebStale] {
         if let Some(job) = db::claim_backfill(pool, lane).await? {
-            fetch_pttweb(pool, web, cipher, policy, job, lane == db::Lane::PttwebOnly).await?;
+            fetch_pttweb(pool, web, cipher, policy, job, true).await?;
             return Ok(true);
         }
     }
-    if db::backfill_shared_pending(pool).await? < SHARED_BUFFER && read_list(pool, web, ids, s).await? {
-        return Ok(true);
+    if board.is_some() && (storing || shared < SHARED_BUFFER) {
+        return read_list(pool, web, board, min_push).await;
     }
     if let Some(job) = db::claim_backfill(pool, db::Lane::PttwebShared).await? {
-        fetch_pttweb(pool, web, cipher, policy, job, true).await?;
+        // PTT 上還在的，被截斷就改排給 PTT，不存不完整的
+        fetch_pttweb(pool, web, cipher, policy, job, false).await?;
         return Ok(true);
     }
-    Ok(false)
+    // 剩下的都在等 PTT：pttweb 先做後面階段的（下一步就領得到）
+    Ok(refill(pool, ids, staged, small_max, &last, min_push, true).await? > 0)
 }
 
-/// 依目前階段決定這篇列表文章要不要排入。
-/// - Full（第 1 階段小板／非分階段）：依 min_push（-100 = 全部）
-/// - HighOnly（第 2 階段大板）：只收 nrec >= stage2_min_push
-/// - Complement（第 3 階段大板補集）：只收 nrec < stage2_min_push（含無推文數）且 >= min_push，與第 2 階段完全互斥
-fn accept_entry(stage: db::BoardStage, nrec: Option<i32>, min_push: i32, stage2_min_push: i32) -> bool {
-    match stage {
-        db::BoardStage::Full => nrec.is_none_or(|n| n >= min_push),
-        db::BoardStage::HighOnly => nrec.is_some_and(|n| n >= stage2_min_push.max(min_push)),
-        db::BoardStage::Complement => nrec.is_none_or(|n| n < stage2_min_push && n >= min_push),
+/// 從存下來的列表（大板，第 2～5 階段）排入文章。回傳排入幾篇。
+///
+/// 階段門檻只在這裡把關，平常的補滿與空閒時的提前取共用：小板（第 1 階段）還有沒翻完的——包括退避中的——
+/// 就一篇都不取。大板的列表可以先翻、先存，但文章要等小板補完才排入。
+///
+/// idle = pttweb 沒事可做（剩下的待抓都在等 PTT）：提前取一頁第 4 階段以後的，那些 pttweb 多半抓得到完整推文。
+pub(crate) async fn refill(
+    pool: &sqlx::PgPool,
+    ids: &[i16],
+    staged: bool,
+    small_max: i32,
+    last: &[String],
+    min_push: i32,
+    idle: bool,
+) -> Result<i64> {
+    if staged && db::small_pending(pool, ids, small_max, last).await? {
+        return Ok(0);
     }
+    if idle {
+        return release(pool, ids, IDLE_RANK, min_push, 1).await;
+    }
+    let (ptt, only) = db::backfill_pending(pool).await?;
+    release(pool, ids, 0, min_push, release_room(ptt, only)).await
 }
 
-/// 替下一個看板往舊讀一頁 pttweb 列表、排入。回傳 false = 所有看板都翻完了。
-async fn read_list(pool: &sqlx::PgPool, web: &ptt::Client, ids: &[i16], s: &Settings) -> Result<bool> {
-    let staged = s.bool("backfill.staged");
-    let small_max = s.int("backfill.small_board_max") as i32;
-    let stage2_min = s.int("backfill.stage2_min_push") as i32;
-    let Some(b) = db::next_backfill_board(pool, ids, staged, small_max).await? else { return Ok(false) };
+/// 還可以從存下來的列表補進幾篇。
+///
+/// 看的是「PTT 能抓的」水位：它不夠就補，不管「只能從 pttweb 抓的」積了多少——
+/// 以前取兩者較大的，pttweb 那邊積滿時 PTT 就算沒事做也補不到文章。
+/// 存下來的一頁裡兩種都有、分不開取，所以另外設合計的放行目標（兩倍），pttweb 那邊不會無限堆積。
+/// 這是「還要不要再取下一頁」的水位，不是硬上限：一頁整頁排入，最後一頁可以超過一點；空閒時的提前取也不看它（一次只取一頁）。
+/// 反過來 PTT 那邊滿了、pttweb 沒事做時，由空閒時的提前取（refill 的 idle）給它工作——但一頁只有一個級別記號（還沒排的最高一級），
+/// 同一頁有 50 推以上還沒取時，它的低推文也取不到，pttweb 會暫時空等。這是維持「高推文先」的取捨，兩個來源不保證都補得滿。
+pub(crate) fn release_room(ptt: i64, only: i64) -> i64 {
+    (SHARED_BUFFER - ptt).min(2 * SHARED_BUFFER - ptt - only).max(0)
+}
+
+/// 從存下來的列表排入文章，直到排了 room 篇、取了 RELEASE_PAGES 頁、或沒有了。回傳排入幾篇
+async fn release(pool: &sqlx::PgPool, ids: &[i16], min_rank: i16, min_push: i32, room: i64) -> Result<i64> {
+    let mut queued = 0;
+    for _ in 0..RELEASE_PAGES {
+        if queued >= room {
+            break;
+        }
+        let Some(n) = db::release_list(pool, ids, min_rank, min_push).await? else { break };
+        queued += n as i64;
+    }
+    Ok(queued)
+}
+
+/// 替看板 b 往舊讀一頁 pttweb 列表：排入，或存起來（大板）。回傳 false = 沒有要翻的看板。
+pub(crate) async fn read_list(pool: &sqlx::PgPool, web: &ptt::Client, b: Option<db::BackfillBoard>, min_push: i32) -> Result<bool> {
+    let Some(b) = b else { return Ok(false) };
     if !ptt::valid_board(&b.name) {
-        db::backfill_page(pool, b.board_id, &[], None, db::BoardStage::Full).await?;
+        db::backfill_page(pool, b.board_id, b.next_page, &[], None, db::BoardStage::Full, min_push).await?;
         return Ok(true);
     }
-    let page = match web.get(&pttweb::list_path(&b.name, b.next_page.map(i64::from))).await? {
+    let got = match web.get(&pttweb::list_path(&b.name, b.next_page.map(i64::from))).await {
+        Ok(g) => g,
+        // 讀不到（403、連續 500、重試用完的連線錯誤…）：都記在這個看板上退避，下一步換別的看板。
+        // 不記的話同一個看板會被一挑再挑，後面的階段永遠輪不到（審查 60b）；記滿 STUCK_FAILS 次就不再擋後面的階段。
+        // 整個網站都連不上時每個看板各記一次、各自退避，恢復後讀成功就歸零。
+        Err(e) => {
+            let wait = db::backfill_list_failed(pool, b.board_id, b.next_page).await?;
+            warn!(board = %b.name, page = ?b.next_page, wait_minutes = ?wait, error = %e, "補舊文：列表頁讀不到，這個看板稍後再試");
+            // 被拒絕的是這一頁的事，換下一個看板繼續；其他的（可能是整站的問題）照舊往上報，外層會停一下
+            return if e.is::<ptt::Rejected>() { Ok(true) } else { Err(e) };
+        }
+    };
+    let page = match got {
         ptt::Fetched::Ok(html) => pttweb::parse_list(&html, &b.name),
         // 第一頁就 404：pttweb 沒有這個看板
         ptt::Fetched::NotFound if b.next_page.is_none() => {
-            db::backfill_page(pool, b.board_id, &[], None, db::BoardStage::Full).await?;
+            db::backfill_page(pool, b.board_id, None, &[], None, db::BoardStage::Full, min_push).await?;
             warn!(board = %b.name, "補舊文：pttweb 沒有這個看板，略過");
             return Ok(true);
         }
         // 翻到一半才 404：不是「沒有這個看板」，保留游標稍後再試
         ptt::Fetched::NotFound => {
-            let wait = db::backfill_list_failed(pool, b.board_id).await?;
-            warn!(board = %b.name, page = ?b.next_page, wait_minutes = wait, "補舊文：列表頁回 404，保留游標稍後再試");
+            let wait = db::backfill_list_failed(pool, b.board_id, b.next_page).await?;
+            warn!(board = %b.name, page = ?b.next_page, wait_minutes = ?wait, "補舊文：列表頁回 404，保留游標稍後再試");
             return Ok(true);
         }
     };
@@ -218,16 +302,14 @@ async fn read_list(pool: &sqlx::PgPool, web: &ptt::Client, ids: &[i16], s: &Sett
         pttweb::Older::Next(n) => Some(n),
         pttweb::Older::End => None,
         pttweb::Older::Unknown(why) => {
-            let wait = db::backfill_list_failed(pool, b.board_id).await?;
-            warn!(board = %b.name, page = ?b.next_page, why, wait_minutes = wait, "補舊文：列表頁判斷不出下一頁，保留游標稍後再試");
+            let wait = db::backfill_list_failed(pool, b.board_id, b.next_page).await?;
+            warn!(board = %b.name, page = ?b.next_page, why, wait_minutes = ?wait, "補舊文：列表頁判斷不出下一頁，保留游標稍後再試");
             return Ok(true);
         }
     };
-    let min = s.int("backfill.min_push") as i32;
     let picks: Vec<db::Pick> = page
         .entries
         .iter()
-        .filter(|e| accept_entry(b.stage, e.nrec, min, stage2_min))
         .filter_map(|e| {
             ptt::id_timestamp(&e.ptt_id).map(|t| db::Pick {
                 ptt_id: e.ptt_id.clone(),
@@ -239,21 +321,14 @@ async fn read_list(pool: &sqlx::PgPool, web: &ptt::Client, ids: &[i16], s: &Sett
             })
         })
         .collect();
-    let queued = db::backfill_page(pool, b.board_id, &picks, next, b.stage).await?;
+    let Some((queued, stored)) = db::backfill_page(pool, b.board_id, b.next_page, &picks, next, b.stage, min_push).await? else {
+        info!(board = %b.name, page = ?b.next_page, "補舊文：游標已經不在這一頁（別的工作者先寫了），這次讀到的不用");
+        return Ok(true);
+    };
     if next.is_none() {
-        match b.stage {
-            db::BoardStage::HighOnly => {
-                info!(board = %b.name, stage = "2_high", "補舊文：第 2 階段高推文已翻完，待第 3 階段補齊剩餘文章");
-            }
-            db::BoardStage::Full => {
-                info!(board = %b.name, stage = "1_small", "補舊文：小板全部翻完");
-            }
-            db::BoardStage::Complement => {
-                info!(board = %b.name, stage = "3_rest", "補舊文：第 3 階段全部翻完");
-            }
-        }
-    } else if queued > 0 && next.is_some_and(|n| n % 25_000 == 0) {
-        info!(board = %b.name, stage = ?b.stage, n = ?next, queued, "補舊文：讀完一頁列表");
+        info!(board = %b.name, stage = ?b.stage, "補舊文：看板列表翻完");
+    } else if next.is_some_and(|n| n % 25_000 == 0) {
+        info!(board = %b.name, stage = ?b.stage, n = ?next, queued, stored, "補舊文：讀完一頁列表");
     }
     Ok(true)
 }
@@ -525,18 +600,76 @@ mod tests {
     }
 
     #[test]
-    fn stage_partition_is_disjoint_and_complete() {
-        for nrec in [None, Some(-100), Some(-10), Some(0), Some(19), Some(20), Some(99), Some(100)] {
-            let s2 = accept_entry(db::BoardStage::HighOnly, nrec, -100, 20);
-            let s3 = accept_entry(db::BoardStage::Complement, nrec, -100, 20);
-            assert_ne!(s2, s3, "nrec={nrec:?} 應恰好落在第 2 或第 3 階段之一");
-            assert!(accept_entry(db::BoardStage::Full, nrec, -100, 20));
+    fn only_heavily_pushed_articles_are_left_to_ptt() {
+        let e = |nrec, deleted| pttweb::ListEntry { ptt_id: String::new(), title: String::new(), author: String::new(), nrec, deleted, recycled: false };
+        assert_eq!(route(&e(Some(50), false)), "ptt");
+        assert_eq!(route(&e(Some(49), false)), "any");
+        assert_eq!(route(&e(None, false)), "any");
+        assert_eq!(route(&e(Some(100), true)), "pttweb");
+    }
+
+    /// 0100：對著假的 pttweb 跑排程：大板翻列表存起來、待抓的由高推文補進來，翻完、排完就完成
+    #[tokio::test]
+    async fn step_stores_big_board_lists_and_releases_high_push_first() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Some(url) = std::env::var("PINTT_TEST_DB").ok().filter(|u| !u.is_empty()) else { return };
+        let _guard = crate::db_tests::LOCK.lock().await;
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let marked: bool = sqlx::query_scalar("SELECT to_regclass('meta.test_database') IS NOT NULL").fetch_one(&pool).await.unwrap();
+        assert!(marked);
+        sqlx::raw_sql("TRUNCATE archive.articles, archive.boards CASCADE; INSERT INTO archive.boards (name) VALUES ('Big');
+                       INSERT INTO archive.backfill_boards (board_id, next_page) SELECT id, 50 FROM archive.boards").execute(&pool).await.unwrap();
+        let id: i16 = sqlx::query_scalar("SELECT id FROM archive.boards").fetch_one(&pool).await.unwrap();
+
+        // n=50 → 下一頁 25 → 最舊。每頁一篇 80 推、一篇 5 推；文章頁一律 404
+        let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", srv.local_addr().unwrap());
+        let hits = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = srv.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = c.read(&mut buf).await.unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(path.clone());
+                let entry = |i: i64, nrec: i32| format!(
+                    "<div class='e7-container'><span class='e7-recommendScore'>{nrec}</span><a class='e7-article-default' href='/bbs/Big/M.{}.A.0AB'><span class='e7-show-if-device-is-not-xs'><span>t{i}</span></span></a></div>",
+                    1_500_000_000 + i);
+                let (code, body) = match path.strip_prefix("/bbs/Big/page?n=").and_then(|n| n.parse::<i64>().ok()) {
+                    Some(n) => ("200 OK", format!("{}{}<a href='/bbs/Big/page?n={}'>下一頁</a>", entry(n, 80), entry(n + 1, 5), n - 25)),
+                    None => ("404 Not Found", String::new()),
+                };
+                let _ = c.write_all(format!("HTTP/1.1 {code}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let web = ptt::Client::for_test(Box::leak(base.into_boxed_str())).unwrap();
+        let (cipher, _) = crate::db_tests::tools();
+        let (s, _) = Settings::with_overrides([
+            ("backfill.min_push".to_string(), serde_json::json!(-100)),
+            ("backfill.small_board_max".to_string(), serde_json::json!(10)),
+        ]);
+        let policy = schedule::Policy::from_settings(&s);
+        let nrecs = || async {
+            sqlx::query_scalar::<_, i16>("SELECT index_nrec FROM archive.articles ORDER BY id").fetch_all(&pool).await.unwrap()
+        };
+        let mut turn = 0;
+        assert!(step(&pool, &web, &cipher, &policy, &[id], &s, &mut turn).await.unwrap());
+        assert!(nrecs().await.is_empty(), "先存列表，不直接排入");
+        assert!(step(&pool, &web, &cipher, &policy, &[id], &s, &mut turn).await.unwrap());
+        assert_eq!(hits.lock().unwrap().clone(), ["/bbs/Big/page?n=50", "/bbs/Big/page?n=25"]);
+        // 列表翻完：全部依序補進來，沒有再翻一次列表
+        step(&pool, &web, &cipher, &policy, &[id], &s, &mut turn).await.unwrap();
+        let mut all = nrecs().await;
+        all.sort();
+        assert_eq!(all, [5, 5, 80, 80]);
+        // 待抓的不滿時會往下一級補，但領取時一律高推文先
+        let mut claimed = Vec::new();
+        while let Some((_, n)) = db::claim_backfill_skip(&pool, db::Lane::Ptt, &[]).await.unwrap() {
+            claimed.push(n.unwrap());
         }
-        assert!(accept_entry(db::BoardStage::HighOnly, Some(20), -100, 20));
-        assert!(!accept_entry(db::BoardStage::HighOnly, Some(19), -100, 20));
-        assert!(!accept_entry(db::BoardStage::HighOnly, None, -100, 20));
-        assert!(accept_entry(db::BoardStage::Complement, Some(19), -100, 20));
-        assert!(accept_entry(db::BoardStage::Complement, None, -100, 20));
-        assert!(!accept_entry(db::BoardStage::Complement, Some(20), -100, 20));
+        assert_eq!(claimed[..2], [80, 80]);
+        let done: bool = sqlx::query_scalar("SELECT done_at IS NOT NULL FROM archive.backfill_boards").fetch_one(&pool).await.unwrap();
+        assert!(done);
+        assert!(hits.lock().unwrap().iter().filter(|p| p.contains("page?")).count() == 2);
     }
 }

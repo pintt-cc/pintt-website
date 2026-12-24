@@ -18,6 +18,19 @@ const MIN_GAP_MS: u64 = 1000;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ATTEMPTS: u32 = 5;
 
+/// 這一頁被對方拒絕（轉址、429 以外的 4xx、連續 500）：馬上重試同一頁多半沒用，由呼叫端決定怎麼退避。
+/// 重試用完的暫時性錯誤（429、5xx、連線）不是這個型別。
+#[derive(Debug)]
+pub struct Rejected(pub String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 pub enum Fetched {
     Ok(String),
     NotFound,
@@ -76,7 +89,7 @@ impl Client {
     async fn pace(&self) {
         let mut last = self.last.lock().await;
         let base = self.gap_ms.load(std::sync::atomic::Ordering::Relaxed).max(MIN_GAP_MS);
-        let gap = Duration::from_millis(base + fastrand::u64(0..150));
+        let gap = Duration::from_millis(base);
         let elapsed = last.elapsed();
         if elapsed < gap {
             tokio::time::sleep(gap - elapsed).await;
@@ -110,13 +123,13 @@ impl Client {
                         return Ok(Fetched::NotFound);
                     }
                     if status.is_redirection() || (status.is_client_error() && status.as_u16() != 429) {
-                        bail!("{path} 回應 {status}");
+                        return Err(Rejected(format!("{path} 回應 {status}")).into());
                     }
                     // PTT 網頁版偶爾對特定損毀文章永久回 500：最多快速重試 1 次（5 秒），不原地卡死整條佇列 7.5 分鐘
                     if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR {
                         err500 += 1;
                         if err500 >= 2 {
-                            bail!("{path} 連續回應 {status}");
+                            return Err(Rejected(format!("{path} 連續回應 {status}")).into());
                         }
                         tracing::warn!(%path, %status, attempt, "單頁 500，5 秒後快速重試一次");
                         tokio::time::sleep(Duration::from_secs(5)).await;

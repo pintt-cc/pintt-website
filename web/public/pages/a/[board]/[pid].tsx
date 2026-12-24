@@ -184,8 +184,10 @@ export default function ArticlePage(p: Props) {
               // 分享預覽：看板、推噓數、內文開頭（不含網址）；有圖就用第一張圖
               description,
               // 分享預覽的圖：本文裡的第一張圖（推文裡的圖常是梗圖，不用）；本文沒有圖就用新聞連結的預覽縮圖
-              image: shareImage,
-            }}>
+              // 都沒有就用本站產生的分享圖卡（看板、標題、推噓數、鄉民摘要）
+              image: shareImage ?? (base.startsWith("https://") ? `${base}/api/og/a/${a.board}/${a.ptt_id}.png` : undefined),
+            }}
+            rss={{ href: `/b/${a.board}/rss.xml`, title: `PinTT ${a.board_title}板熱門文章` }}>
       <div className="wrap layout">
         <ArticleMain d={d} bbs={p.bbs} />
         <ArticleAside d={d} />

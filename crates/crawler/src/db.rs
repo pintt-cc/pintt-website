@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
+use std::io::Write;
 
 /// 每隔幾個版本存一份完整快照，避免差異鏈太長。
 const SNAPSHOT_EVERY: i32 = 10;
@@ -303,15 +304,13 @@ pub async fn backfill_boards_ensure(pool: &PgPool, names: &[String]) -> Result<V
     Ok(ids)
 }
 
-/// 三階段補爬中，目前翻這一頁所處的模式（見 0057）
+/// 讀回來的這一頁列表怎麼處理（見 0100）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardStage {
-    /// 全收（第 1 階段小板、新板探測第一頁，或未開啟三階段模式）：依 backfill.min_push 收錄，翻完即 done_at
+    /// 直接排入（第 1 階段小板、第 6 階段最後才補的看板、新板探測第一頁，或未開啟分階段）：翻完即 done_at
     Full,
-    /// 第 2 階段（中大型板）：只收 nrec >= stage2_min_push；翻到最舊時記 high_done_at 並把 next_page 回到起點
-    HighOnly,
-    /// 第 3 階段（中大型板收尾）：只收 nrec < stage2_min_push 的補集（與第 2 階段互斥零重複），翻完即 done_at
-    Complement,
+    /// 大板：整頁存進 backfill_lists，之後依推文數分級排入（release_lists）；翻完記 list_done_at
+    Store,
 }
 
 pub struct BackfillBoard {
@@ -322,105 +321,102 @@ pub struct BackfillBoard {
     pub stage: BoardStage,
 }
 
-/// 下一個要往舊翻的看板。
-/// `staged = true` 時依序：① 尚未探測總篇數的新板 → ② 小板（next_page <= small_max）由小到大逐板啃完 →
-/// ③ 大板第 2 階段高推文輪流翻 → ④ 大板第 3 階段補集由小到大收尾。
+/// 連續讀不出列表這麼多次的看板當成「卡住」（退避已到最長的一天一次，約一週）：
+/// 後台看得到、之後還會再試，但不再擋住後面的階段——不然一個壞掉的看板會讓整個補舊文停在原地。
+pub const STUCK_FAILS: i32 = 8;
+
+/// 下一個要往舊翻的看板。`staged = true` 時依序：
+/// 0. 還沒讀過第一頁的新板（探測總篇數）
+/// 1. 第 1 階段：小板（剩餘篇數 <= small_max，而且還沒開始存列表）由小到大逐板翻完
+/// 2. 大板輪流翻，列表存起來
+/// 3. 第 6 階段：last（買賣、徵求類）由小到大，還沒探測過的也算在這一階段（第一頁就會直接排入文章，不能提前讀）。
+///    前面的看板都要先完成才輪到：列表翻完、存下來的也都排完。還在退避中的看板也算沒完成（它只是暫時讀不到）；
+///    卡住的（見 STUCK_FAILS）與只剩讀不出來的存頁的不算。
+///
+/// last 是小寫的看板名稱。
 pub async fn next_backfill_board(
     pool: &PgPool,
     ids: &[i16],
     staged: bool,
     small_max: i32,
+    last: &[String],
 ) -> Result<Option<BackfillBoard>> {
-    if !staged {
-        let r = sqlx::query(
-            "SELECT bb.board_id, b.name, bb.next_page FROM archive.backfill_boards bb JOIN archive.boards b ON b.id = bb.board_id
-              WHERE bb.board_id = ANY($1) AND bb.done_at IS NULL AND (bb.list_retry_at IS NULL OR bb.list_retry_at <= now())
-              ORDER BY bb.updated_at LIMIT 1",
-        )
-        .bind(ids)
-        .fetch_optional(pool)
-        .await?;
-        return Ok(r.map(|r| BackfillBoard {
-            board_id: r.get("board_id"),
-            name: r.get("name"),
-            next_page: r.get("next_page"),
-            stage: BoardStage::Full,
-        }));
-    }
-    // 0. 還沒讀過第 1 頁的新板（先探測總篇數）
-    if let Some(r) = sqlx::query(
-        "SELECT bb.board_id, b.name, bb.next_page FROM archive.backfill_boards bb JOIN archive.boards b ON b.id = bb.board_id
-          WHERE bb.board_id = ANY($1) AND bb.done_at IS NULL AND (bb.list_retry_at IS NULL OR bb.list_retry_at <= now()) AND bb.next_page IS NULL AND bb.high_done_at IS NULL
-          ORDER BY bb.updated_at LIMIT 1",
-    )
-    .bind(ids)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok(Some(BackfillBoard {
-            board_id: r.get("board_id"),
-            name: r.get("name"),
-            next_page: r.get("next_page"),
-            stage: BoardStage::Full,
-        }));
-    }
-    // 1. 第 1 階段：小型冷門板（next_page <= small_max 且未進過第 2 階段），最小板優先一次啃完
-    if small_max > 0 {
-        if let Some(r) = sqlx::query(
-            "SELECT bb.board_id, b.name, bb.next_page FROM archive.backfill_boards bb JOIN archive.boards b ON b.id = bb.board_id
-              WHERE bb.board_id = ANY($1) AND bb.done_at IS NULL AND (bb.list_retry_at IS NULL OR bb.list_retry_at <= now()) AND bb.high_done_at IS NULL
-                AND bb.stage2_start_page IS NULL AND bb.next_page IS NOT NULL AND bb.next_page <= $2
-              ORDER BY bb.next_page ASC, bb.updated_at ASC LIMIT 1",
-        )
-        .bind(ids)
-        .bind(small_max)
-        .fetch_optional(pool)
-        .await?
-        {
-            return Ok(Some(BackfillBoard {
-                board_id: r.get("board_id"),
-                name: r.get("name"),
-                next_page: r.get("next_page"),
-                stage: BoardStage::Full,
-            }));
-        }
-    }
-    // 2. 第 2 階段：中大型看板先收高推文（各看板輪流）
-    if let Some(r) = sqlx::query(
-        "SELECT bb.board_id, b.name, bb.next_page FROM archive.backfill_boards bb JOIN archive.boards b ON b.id = bb.board_id
-          WHERE bb.board_id = ANY($1) AND bb.done_at IS NULL AND (bb.list_retry_at IS NULL OR bb.list_retry_at <= now()) AND bb.high_done_at IS NULL
-          ORDER BY bb.updated_at ASC LIMIT 1",
-    )
-    .bind(ids)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok(Some(BackfillBoard {
-            board_id: r.get("board_id"),
-            name: r.get("name"),
-            next_page: r.get("next_page"),
-            stage: BoardStage::HighOnly,
-        }));
-    }
-    // 3. 第 3 階段：中大型看板補齊剩餘補集（由小到大逐板結案）
     let r = sqlx::query(
-        "SELECT bb.board_id, b.name, bb.next_page FROM archive.backfill_boards bb JOIN archive.boards b ON b.id = bb.board_id
-          WHERE bb.board_id = ANY($1) AND bb.done_at IS NULL AND (bb.list_retry_at IS NULL OR bb.list_retry_at <= now()) AND bb.high_done_at IS NOT NULL
-          ORDER BY bb.next_page ASC NULLS LAST, bb.updated_at ASC LIMIT 1",
+        "SELECT * FROM (
+           SELECT bb.board_id, b.name, bb.next_page, bb.updated_at,
+                  CASE WHEN NOT $2 THEN 7
+                       WHEN lower(b.name) = ANY($4) THEN 6
+                       WHEN bb.next_page IS NULL THEN 0
+                       WHEN bb.next_page <= $3 AND bb.stage2_start_page IS NULL THEN 1
+                       ELSE 2 END AS step
+             FROM archive.backfill_boards bb JOIN archive.boards b ON b.id = bb.board_id
+            WHERE bb.board_id = ANY($1) AND bb.done_at IS NULL AND bb.list_done_at IS NULL
+              AND (bb.list_retry_at IS NULL OR bb.list_retry_at <= now())) x
+          WHERE step <> 6 OR NOT EXISTS (
+                SELECT 1 FROM archive.backfill_boards p JOIN archive.boards pb ON pb.id = p.board_id
+                 WHERE p.board_id = ANY($1) AND p.done_at IS NULL AND lower(pb.name) <> ALL($4) AND p.list_fails < $5
+                   AND (p.list_done_at IS NULL
+                        OR EXISTS (SELECT 1 FROM archive.backfill_lists l WHERE l.board_id = p.board_id AND l.rank < 9)))
+          ORDER BY step, CASE WHEN step IN (1, 6) THEN next_page END NULLS FIRST, updated_at LIMIT 1",
     )
     .bind(ids)
+    .bind(staged)
+    .bind(small_max)
+    .bind(last)
+    .bind(STUCK_FAILS)
     .fetch_optional(pool)
     .await?;
     Ok(r.map(|r| BackfillBoard {
         board_id: r.get("board_id"),
         name: r.get("name"),
         next_page: r.get("next_page"),
-        stage: BoardStage::Complement,
+        stage: if r.get::<i32, _>("step") == 2 { BoardStage::Store } else { BoardStage::Full },
     }))
 }
 
+/// 第 1 階段還沒結束嗎？還有小板（或還沒探測、不知道大小的看板）沒翻完，就不能取大板存下來的文章。
+/// 退避中的小板也算（暫時讀不到不代表補完了）；卡住的（見 STUCK_FAILS）與最後一批看板不算。
+pub async fn small_pending(pool: &PgPool, ids: &[i16], small_max: i32, last: &[String]) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM archive.backfill_boards bb JOIN archive.boards b ON b.id = bb.board_id
+            WHERE bb.board_id = ANY($1) AND bb.done_at IS NULL AND bb.list_done_at IS NULL
+              AND bb.stage2_start_page IS NULL AND (bb.next_page IS NULL OR bb.next_page <= $2)
+              AND lower(b.name) <> ALL($3) AND bb.list_fails < $4)",
+    )
+    .bind(ids)
+    .bind(small_max)
+    .bind(last)
+    .bind(STUCK_FAILS)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// 存下來的列表（backfill_lists）不見了、但看板的游標與「列表翻完」的記號還在：
+/// 這樣的看板找到的文章比排入的多、卻沒有任何存頁——照原樣跑的話，那些文章永遠不會被排入，
+/// 列表翻完的看板也不會再被挑到。把它們改回從開始存列表的那一頁重翻（已經排入過的文章不會重複）。
+/// 正常運作不會出現這種狀態（最後一頁存頁取完的同一個交易就標完成），所以每次啟動檢查一次是安全的。
+///
+/// 這只救得回「還沒取出來的存頁」。**只用網站資料備份還原**時，待抓的文章（archive.articles）也不在備份裡，
+/// 已經取出排入、還沒抓的那些不會回來，這裡也看不出來（審查 59f）：補舊文的進度只能靠完整備份還原，
+/// 否則要手動歸零重補，做法見 docs/architecture.md。
+/// 回傳改了幾個看板
+pub async fn rewind_lost_lists(pool: &PgPool) -> Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE archive.backfill_boards bb
+            SET next_page = stage2_start_page, list_done_at = NULL, list_fails = 0, list_retry_at = NULL,
+                tier_found = '{0,0,0,0}', tier_queued = '{0,0,0,0}', updated_at = now()
+          WHERE done_at IS NULL AND stage2_start_page IS NOT NULL
+            AND (SELECT sum(f) FROM unnest(tier_found) f) > (SELECT sum(q) FROM unnest(tier_queued) q)
+            AND NOT EXISTS (SELECT 1 FROM archive.backfill_lists l WHERE l.board_id = bb.board_id)",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
 /// 排入補檔的一篇（來自 pttweb 的看板列表）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pick {
     pub ptt_id: String,
     pub title: String,
@@ -431,100 +427,261 @@ pub struct Pick {
     pub src: &'static str,
 }
 
-/// 讀完一頁列表：排入（已經有的略過），依目前階段更新頁碼與完成狀態。
+/// 推文數分級（tier_found、tier_queued 的順序）：第 2 階段 50 以上、第 3 階段 30～49、第 4 階段 10～29、第 5 階段其餘
+const TIERS: [i32; 3] = [50, 30, 10];
+/// 存下來的列表中內容讀不出來的（不再領取）
+const RANK_BROKEN: i16 = 9;
+
+/// 這篇屬於第幾級（0～3）；沒有推文數的算最後一級
+fn tier_of(nrec: Option<i32>) -> usize {
+    TIERS.iter().position(|t| nrec.is_some_and(|n| n >= *t)).unwrap_or(TIERS.len())
+}
+
+/// 第幾級 ↔ 第幾階段（backfill_lists.rank）
+fn rank_of(tier: usize) -> i16 {
+    tier as i16 + 2
+}
+
+fn tier_counts<'a>(picks: impl Iterator<Item = &'a Pick>) -> [i32; 4] {
+    let mut n = [0; 4];
+    picks.for_each(|p| n[tier_of(p.nrec)] += 1);
+    n
+}
+
+fn pack_entries(picks: &[Pick]) -> Result<Vec<u8>> {
+    let rows: Vec<_> = picks.iter().map(|p| serde_json::json!([p.ptt_id, p.title, p.author, p.nrec, p.src])).collect();
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    z.write_all(&serde_json::to_vec(&rows)?)?;
+    Ok(z.finish()?)
+}
+
+fn unpack_entries(raw: &[u8]) -> Result<Vec<Pick>> {
+    let rows: Vec<(String, String, String, Option<i32>, String)> = serde_json::from_reader(flate2::read::ZlibDecoder::new(raw))?;
+    rows.into_iter()
+        .map(|(ptt_id, title, author, nrec, src)| {
+            let posted = crate::ptt::id_timestamp(&ptt_id).with_context(|| format!("文章代碼不對：{ptt_id}"))?;
+            let src = ["ptt", "pttweb", "any"].into_iter().find(|s| *s == src).with_context(|| format!("來源不對：{src}"))?;
+            Ok(Pick { ptt_id, title, author, posted, nrec, src })
+        })
+        .collect()
+}
+
+/// 排入待補（已經有的略過）。
 /// 開站（最早開始備份的看板）之後才發的文章一律略過：平常的爬取已經抓過；超過保留天數的已搬到冷儲存、
 /// 伺服器上沒有那筆了，不略過的話會被當成新文章重新抓一次。
-pub async fn backfill_page(
-    pool: &PgPool,
-    board_id: i16,
-    picks: &[Pick],
-    next_page: Option<i64>,
-    stage: BoardStage,
-) -> Result<u64> {
-    let mut tx = pool.begin().await?;
+async fn insert_picks(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, board_id: i16, picks: &[&Pick]) -> Result<u64> {
+    if picks.is_empty() {
+        return Ok(0);
+    }
     let ids: Vec<&str> = picks.iter().map(|p| p.ptt_id.as_str()).collect();
     let titles: Vec<&str> = picks.iter().map(|p| p.title.as_str()).collect();
     let authors: Vec<&str> = picks.iter().map(|p| p.author.as_str()).collect();
     let posted: Vec<DateTime<Utc>> = picks.iter().map(|p| p.posted).collect();
     let nrecs: Vec<Option<i16>> = picks.iter().map(|p| p.nrec.and_then(|n| i16::try_from(n.clamp(-100, 1000)).ok())).collect();
     let srcs: Vec<&str> = picks.iter().map(|p| p.src).collect();
-    let queued = if picks.is_empty() {
-        0
-    } else {
-        sqlx::query(
-            "INSERT INTO archive.articles (board_id, ptt_id, index_title, index_author, posted_ts, backfill_at, index_nrec, backfill_src)
-             SELECT $1, x.id, x.title, x.author, x.posted, now(), x.nrec, x.src
-               FROM unnest($2::text[], $3::text[], $4::text[], $5::timestamptz[], $6::smallint[], $7::text[])
-                    AS x(id, title, author, posted, nrec, src),
-                    (SELECT min(started_at) AS launch FROM archive.boards) l
-              WHERE x.posted < l.launch
-             ON CONFLICT (board_id, ptt_id) DO NOTHING",
-        )
-        .bind(board_id)
-        .bind(&ids)
-        .bind(&titles)
-        .bind(&authors)
-        .bind(&posted)
-        .bind(&nrecs)
-        .bind(&srcs)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-    };
+    Ok(sqlx::query(
+        "INSERT INTO archive.articles (board_id, ptt_id, index_title, index_author, posted_ts, backfill_at, index_nrec, backfill_src)
+         SELECT $1, x.id, x.title, x.author, x.posted, now(), x.nrec, x.src
+           FROM unnest($2::text[], $3::text[], $4::text[], $5::timestamptz[], $6::smallint[], $7::text[])
+                AS x(id, title, author, posted, nrec, src),
+                (SELECT min(started_at) AS launch FROM archive.boards) l
+          WHERE x.posted < l.launch
+         ON CONFLICT (board_id, ptt_id) DO NOTHING",
+    )
+    .bind(board_id)
+    .bind(&ids)
+    .bind(&titles)
+    .bind(&authors)
+    .bind(&posted)
+    .bind(&nrecs)
+    .bind(&srcs)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+/// 讀完一頁列表：Full = 直接排入推文數 >= min_push 的；Store = 整頁存起來。同一個交易裡把游標往舊移。
+/// page = 這次讀的頁碼（None = 最新一頁）；next_page = None 表示已經是最舊一頁。
+/// 回傳（排入幾篇, 存了幾篇）；None = 這個回應過期了，什麼都沒寫。
+///
+/// 先鎖住看板，確認游標還停在這次讀的那一頁、列表也還沒翻完才寫。不然晚到的回應
+/// （兩個工作者、或部署時新舊版本重疊）會把游標倒退回舊位置、把翻完的看板改回沒翻完。
+pub async fn backfill_page(
+    pool: &PgPool,
+    board_id: i16,
+    page: Option<i32>,
+    picks: &[Pick],
+    next_page: Option<i64>,
+    stage: BoardStage,
+    min_push: i32,
+) -> Result<Option<(u64, usize)>> {
+    let mut tx = pool.begin().await?;
+    let cur: Option<(Option<i32>, bool)> = sqlx::query_as(
+        "SELECT next_page, list_done_at IS NOT NULL OR done_at IS NOT NULL FROM archive.backfill_boards WHERE board_id = $1 FOR UPDATE",
+    )
+    .bind(board_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if cur != Some((page, false)) {
+        return Ok(None);
+    }
     let next = next_page.and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
-    let q_i32 = i32::try_from(queued).unwrap_or(i32::MAX);
-    match stage {
-        BoardStage::HighOnly => {
-            // PostgreSQL UPDATE 的右值讀取更新前的舊欄位：
-            // 首次進第 2 階段時記下原本的 next_page；若本頁已翻到最舊（$2 IS NULL），
-            // 標記 high_done_at 並把 next_page 重設回 stage2_start_page，留給第 3 階段補齊補集。
-            sqlx::query(
-                "UPDATE archive.backfill_boards
-                    SET stage2_start_page = coalesce(stage2_start_page, next_page),
-                        next_page = CASE WHEN $2 IS NULL THEN coalesce(stage2_start_page, next_page) ELSE $2 END,
-                        high_done_at = CASE WHEN $2 IS NULL THEN now() ELSE high_done_at END,
-                        pages_read = pages_read + 1,
-                        queued = queued + $3,
-                        updated_at = now(), list_fails = 0, list_retry_at = NULL
-                  WHERE board_id = $1",
-            )
-            .bind(board_id)
-            .bind(next)
-            .bind(q_i32)
-            .execute(&mut *tx)
-            .await?;
-        }
-        BoardStage::Full | BoardStage::Complement => {
+    let done = match stage {
+        BoardStage::Full => {
+            let wanted: Vec<&Pick> = picks.iter().filter(|p| p.nrec.is_none_or(|n| n >= min_push)).collect();
+            let queued = insert_picks(&mut tx, board_id, &wanted).await?;
             sqlx::query(
                 "UPDATE archive.backfill_boards
                     SET next_page = $2, pages_read = pages_read + 1, queued = queued + $3, updated_at = now(),
                         list_fails = 0, list_retry_at = NULL,
-                        done_at = CASE WHEN $2 IS NULL THEN now() END
+                        -- 這個看板先前存過列表的話，等存下來的也排完才算完成（release_lists）
+                        list_done_at = CASE WHEN $2 IS NULL THEN now() END,
+                        done_at = CASE WHEN $2 IS NULL AND NOT EXISTS (SELECT 1 FROM archive.backfill_lists WHERE board_id = $1) THEN now() END
                   WHERE board_id = $1",
             )
             .bind(board_id)
             .bind(next)
-            .bind(q_i32)
+            .bind(i32::try_from(queued).unwrap_or(i32::MAX))
             .execute(&mut *tx)
             .await?;
+            (queued, 0)
+        }
+        BoardStage::Store => {
+            if !picks.is_empty() {
+                let rank = picks.iter().map(|p| rank_of(tier_of(p.nrec))).min().unwrap_or(rank_of(TIERS.len()));
+                sqlx::query(
+                    "INSERT INTO archive.backfill_lists (board_id, n, rank, entries) VALUES ($1, $2, $3, $4)",
+                )
+                .bind(board_id)
+                .bind(page.unwrap_or(0))
+                .bind(rank)
+                .bind(pack_entries(picks)?)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query(
+                "UPDATE archive.backfill_boards
+                    SET stage2_start_page = coalesce(stage2_start_page, next_page), next_page = $2,
+                        pages_read = pages_read + 1, updated_at = now(), list_fails = 0, list_retry_at = NULL,
+                        tier_found = ARRAY(SELECT a + b FROM unnest(tier_found, $3::int[]) WITH ORDINALITY AS t(a, b, i) ORDER BY i),
+                        list_done_at = CASE WHEN $2 IS NULL THEN now() END,
+                        done_at = CASE WHEN $2 IS NULL AND NOT EXISTS (SELECT 1 FROM archive.backfill_lists WHERE board_id = $1) THEN now() END
+                  WHERE board_id = $1",
+            )
+            .bind(board_id)
+            .bind(next)
+            .bind(&tier_counts(picks.iter())[..])
+            .execute(&mut *tx)
+            .await?;
+            (0, picks.len())
+        }
+    };
+    tx.commit().await?;
+    Ok(Some(done))
+}
+
+/// 從存下來的列表取一頁，把最高一級（而且至少是 min_rank 這個階段）的文章排入待補。
+/// 級數高的先，同一級依翻到的先後（各看板輪流翻，所以也是各看板輪流）。
+/// 回傳 None = 沒有可以取的；Some(篇數) = 排入幾篇（這一級全部低於 min_push、或都已經有了會是 0）
+pub async fn release_list(pool: &PgPool, ids: &[i16], min_rank: i16, min_push: i32) -> Result<Option<u64>> {
+    let mut tx = pool.begin().await?;
+    // 先看該取哪個看板（不鎖），鎖住看板那一列，再取它的一頁。
+    // 同一個看板的取出因此一次只有一個在做，最後「存頁都取完了就標完成」的判斷是在拿到鎖之後才看的：
+    // 兩個工作者同時取末兩頁時，後到的看得到先到的已經刪掉那一頁（審查 59d：以前兩邊都看不到對方，看板永遠標不成完成）。
+    // 鎖的順序和 backfill_page 一樣（先看板、後存頁），不會互等。
+    let Some(board): Option<i16> = sqlx::query_scalar(
+        "SELECT board_id FROM archive.backfill_lists
+          WHERE rank >= $1 AND rank < 9 AND board_id = ANY($2)
+          ORDER BY rank, listed_at, board_id, n LIMIT 1",
+    )
+    .bind(min_rank)
+    .bind(ids)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    sqlx::query("SELECT 1 FROM archive.backfill_boards WHERE board_id = $1 FOR UPDATE").bind(board).execute(&mut *tx).await?;
+    let Some(r) = sqlx::query(
+        "SELECT board_id, n, rank, entries FROM archive.backfill_lists
+          WHERE rank >= $1 AND rank < 9 AND board_id = $2
+          ORDER BY rank, listed_at, n LIMIT 1 FOR UPDATE",
+    )
+    .bind(min_rank)
+    .bind(board)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        // 等鎖的時候被別的工作者取走了：這次沒排到，呼叫端會再來
+        return Ok(Some(0));
+    };
+    let (board_id, n, rank): (i16, i32, i16) = (r.get(0), r.get(1), r.get(2));
+    let picks = match unpack_entries(r.get(3)) {
+        Ok(p) => p,
+        Err(e) => {
+            // 一頁壞掉不能擋住後面全部：標起來留著，看板也不會被當成補完
+            tracing::error!(board_id, n, error = %e, "補舊文：存下來的列表讀不出來，略過這一頁");
+            sqlx::query("UPDATE archive.backfill_lists SET rank = $3 WHERE board_id = $1 AND n = $2")
+                .bind(board_id)
+                .bind(n)
+                .bind(RANK_BROKEN)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(Some(0));
+        }
+    };
+    let now: Vec<&Pick> = picks.iter().filter(|p| rank_of(tier_of(p.nrec)) == rank).collect();
+    let wanted: Vec<&Pick> = now.iter().copied().filter(|p| p.nrec.is_none_or(|v| v >= min_push)).collect();
+    let queued = insert_picks(&mut tx, board_id, &wanted).await?;
+    match picks.iter().map(|p| rank_of(tier_of(p.nrec))).filter(|r| *r > rank).min() {
+        Some(next) => {
+            sqlx::query("UPDATE archive.backfill_lists SET rank = $3 WHERE board_id = $1 AND n = $2")
+                .bind(board_id)
+                .bind(n)
+                .bind(next)
+                .execute(&mut *tx)
+                .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM archive.backfill_lists WHERE board_id = $1 AND n = $2")
+                .bind(board_id)
+                .bind(n)
+                .execute(&mut *tx)
+                .await?;
         }
     }
+    sqlx::query(
+        "UPDATE archive.backfill_boards
+            SET queued = queued + $2,
+                tier_queued = ARRAY(SELECT a + b FROM unnest(tier_queued, $3::int[]) WITH ORDINALITY AS t(a, b, i) ORDER BY i),
+                done_at = CASE WHEN list_done_at IS NOT NULL
+                                AND NOT EXISTS (SELECT 1 FROM archive.backfill_lists WHERE board_id = $1) THEN now() END
+          WHERE board_id = $1",
+    )
+    .bind(board_id)
+    .bind(i32::try_from(queued).unwrap_or(i32::MAX))
+    .bind(&tier_counts(now.into_iter())[..])
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(queued)
+    Ok(Some(queued))
 }
 
 /// 列表頁讀回來但判斷不出下一頁（見 pttweb::older）：游標不動，過一段時間再試（1 小時起、每次加倍、最長一天）。
-/// 回傳這次要等幾分鐘
-pub async fn backfill_list_failed(pool: &PgPool, board_id: i16) -> Result<i32> {
+/// page = 這次讀的頁碼：游標已經不在這一頁（晚到的失敗回報）就不算。
+/// 回傳這次要等幾分鐘；None = 過期的回報，沒有記
+pub async fn backfill_list_failed(pool: &PgPool, board_id: i16, page: Option<i32>) -> Result<Option<i32>> {
     Ok(sqlx::query_scalar(
         "UPDATE archive.backfill_boards
             SET list_fails = list_fails + 1, updated_at = now(),
                 list_retry_at = now() + make_interval(mins => least(60 * (1 << least(list_fails, 5)), 1440))
-          WHERE board_id = $1
+          WHERE board_id = $1 AND next_page IS NOT DISTINCT FROM $2 AND list_done_at IS NULL AND done_at IS NULL
           RETURNING least(60 * (1 << least(list_fails - 1, 5)), 1440)",
     )
     .bind(board_id)
-    .fetch_one(pool)
+    .bind(page)
+    .fetch_optional(pool)
     .await?)
 }
 
@@ -572,7 +729,11 @@ pub async fn claim_backfill_skip(pool: &PgPool, lane: Lane, skip: &[i64]) -> Res
     }
     let r = match lane {
         Lane::Ptt => {
-            sqlx::query(claim!("backfill_src IN ('ptt', 'any')", "coalesce(index_nrec, 0) DESC, posted_ts DESC"))
+            // 等超過兩天的先抓：一直有更高推文的補進來時，排在後面的不能等到第三天被 PttwebStale 抓成不完整的
+            sqlx::query(claim!(
+                "backfill_src IN ('ptt', 'any')",
+                "(backfill_src = 'ptt' AND backfill_at < now() - interval '2 days') DESC, coalesce(index_nrec, 0) DESC, posted_ts DESC"
+            ))
                 .fetch_optional(pool)
                 .await?
         }
@@ -635,12 +796,13 @@ pub async fn backfill_reroute(pool: &PgPool, id: i64, src: &str) -> Result<()> {
     Ok(())
 }
 
-/// 等 PTT 或兩邊都可以抓的待補文章數（pttweb 決定要不要再讀列表）
-pub async fn backfill_shared_pending(pool: &PgPool) -> Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM archive.articles
+/// 現在可以抓的待補文章數：（PTT 能抓的 = ptt 與 any, 只能從 pttweb 抓的）
+pub async fn backfill_pending(pool: &PgPool) -> Result<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE backfill_src IN ('ptt', 'any')), count(*) FILTER (WHERE backfill_src = 'pttweb')
+           FROM archive.articles
           WHERE backfill_at IS NOT NULL AND captured_at IS NULL AND state = 'watching'
-            AND backfill_src IN ('ptt', 'any') AND coalesce(backfill_retry_at, '-infinity') <= now()",
+            AND coalesce(backfill_retry_at, '-infinity') <= now()",
     )
     .fetch_one(pool)
     .await?)

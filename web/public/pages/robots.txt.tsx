@@ -24,6 +24,7 @@ export const getServerSideProps: GetServerSideProps = async ({ req, res }) => {
         "Allow: /",
         "Allow: /api/th/",
         "Allow: /api/lp/",
+        "Allow: /api/og/",
         "Disallow: /api/",
         "Disallow: /account",
         "Disallow: /bookmarks",

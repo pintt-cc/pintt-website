@@ -163,6 +163,7 @@ export default function ListPage(p: Props) {
   return (
     <Layout title={`${heading} · PinTT`} bbs={p.bbs} site={data.site} boards={data.boards} activeBoard={board} ticker={data.ticker}
             noindex={data.indexable === false || page > 1 || (!isPeriod && sort !== defaultSort)}
+            rss={kind === "topic" ? { href: `${topicHref(key_)}/rss.xml`, title: `PinTT「${key_}」相關文章` } : board ? { href: `/b/${board}/rss.xml`, title: `PinTT ${boardTitle}板熱門文章` } : undefined}
             jsonLd={jsonLd} meta={{ path: page > 1 ? href(page) : path, description: desc }}>
       <div className="wrap layout">
         <main className="main">

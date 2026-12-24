@@ -16,7 +16,7 @@ export const FALLBACK_BOARDS: Board[] = [
 ];
 
 export default function Layout({
-  title, bbs: initialBbs, site, boards, activeBoard, ticker, children, noindex, meta, jsonLd,
+  title, bbs: initialBbs, site, boards, activeBoard, ticker, children, noindex, meta, jsonLd, rss,
 }: {
   title: string; bbs: boolean; site?: Site; boards?: Board[]; activeBoard?: string | null; ticker?: Brief[];
   children: ReactNode; noindex?: boolean;
@@ -32,6 +32,8 @@ export default function Layout({
   };
   /** 結構化資料（JSON-LD，例如 DiscussionForumPosting / BreadcrumbList） */
   jsonLd?: Record<string, unknown> | Record<string, unknown>[];
+  /** 這一頁對應的 RSS（看板、話題；沒給就是全站的） */
+  rss?: { href: string; title: string };
 }) {
   const [bbs, setBbs] = useState(initialBbs);
   const toggle = () => {
@@ -95,6 +97,7 @@ export default function Layout({
         <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
         {/* 加到主畫面後以獨立視窗開啟 */}
         <link rel="manifest" href="/manifest.webmanifest" />
+        <link rel="alternate" type="application/rss+xml" title={rss?.title ?? "PinTT：PTT 熱門文章"} href={rss?.href ?? "/rss.xml"} />
         <meta name="apple-mobile-web-app-title" content="PinTT" />
         {base && !noindex && canonicalPath && <link rel="canonical" href={base + canonicalPath} />}
         {siteLd && <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: siteLd }} />}
@@ -124,8 +127,9 @@ export default function Layout({
         <div className="wrap">
           <Link href="/" className="logo-chip" aria-label="PinTT 首頁"><Logo cell={4} /></Link>
           <nav className="nav" aria-label="看板" ref={navRef}>
-            <Link href="/" className={!activeBoard && !/^\/memes?(\/|$)/.test(pathname) ? "on" : ""}>熱門</Link>
+            <Link href="/" className={!activeBoard && !/^\/(memes?|links|fastest)(\/|$)/.test(pathname) ? "on" : ""}>熱門</Link>
             {site?.memes && <Link href="/memes" className={/^\/memes?(\/|$)/.test(pathname) ? "on" : ""}>梗圖</Link>}
+            {site?.links && <Link href="/links" className={/^\/links(\/|$)/.test(pathname) ? "on" : ""}>轉貼</Link>}
             {list.map((b) => (
               <Link key={b.name} href={`/b/${b.name}`} className={activeBoard === b.name ? "on" : ""}>{b.title}</Link>
             ))}
@@ -165,6 +169,9 @@ export default function Layout({
           <span className="sp" />
           {/* 瀏覽器能直接安裝就跳出安裝視窗，不能的話看說明；已經從主畫面開啟時不顯示 */}
           <Link href="/about#install" className="install-link" onClick={(e) => { if (promptInstall()) e.preventDefault(); }}>加到主畫面</Link>
+          <Link href="/fastest">最快爆文</Link>
+          {/* 訂閱來源是 XML，不是頁面：用一般連結 */}
+          <a href={rss?.href ?? "/rss.xml"}>RSS</a>
           <Link href="/about">關於</Link>
           <Link href="/about#terms">服務條款</Link>
           <Link href="/request" rel="nofollow">申請刪除</Link>

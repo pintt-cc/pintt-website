@@ -1,4 +1,4 @@
-export type Site = { version: string; memes?: boolean; indexable?: boolean; base_url?: string; source_url?: string };
+export type Site = { version: string; memes?: boolean; links?: boolean; indexable?: boolean; base_url?: string; source_url?: string };
 export type Board = { name: string; title: string };
 /** 梗圖牆：一張圖與最近的使用紀錄（新的在前） */
 export type MemeUse = { board: string; board_title: string; ptt_id: string; title: string; at: string; tag: string; user: string; text: string };
@@ -17,6 +17,16 @@ export type MemePage = {
 export type Memes = {
   site: Site; range: string; sort: string; board: string | null; q: string; min_articles: number; min_users: number; page: number; total: number; has_more: boolean;
   items: Meme[]; boards: (Board & { n: number })[]; nav_boards: Board[];
+};
+/** 轉貼排行的一個連結：預覽卡片 + 在討論它的文章（推文多的在前） */
+export type SharedLink = {
+  id: number; url: string; title: string; description: string | null; site: string | null; img: string | null; ext?: boolean; w: number | null; h: number | null;
+  n: number; heat: number; boards: number; first: string; last: string;
+  articles: { board: string; board_title: string; ptt_id: string; title: string; net: number; posted_ts: string }[];
+};
+export type SharedLinks = {
+  site: Site; range: string; sort: string; board: string | null; page: number; total: number; has_more: boolean;
+  items: SharedLink[]; boards: (Board & { n: number })[]; nav_boards: Board[];
 };
 /** 連結預覽（Open Graph）；img 是本站轉存的縮圖網址 */
 /** 縮網址 → 實際網址 */
@@ -61,4 +71,17 @@ export type ArticleData = {
   digest?: Digest | null;
   /** 爬升最快：最近一小時推文增加最多的文章（不含本篇與每天固定的例行文） */
   rising?: Brief[];
+};
+/** 最快爆文：mins = 發文後幾分鐘淨推文到 hot_net */
+export type FastItem = { id: number; board: string; board_title: string; ptt_id: string; title: string; posted_ts: string; net: number; up: number; down: number; mins: number };
+export type Fastest = {
+  site: Site; range: string; board: string | null; hot_net: number; page: number; total: number; has_more: boolean;
+  items: FastItem[]; boards: (Board & { n: number })[]; nav_boards: Board[];
+};
+/** 看板數據（近 days_span 天的公開文章；時間是台北時間） */
+export type BoardStats = {
+  site: Site; nav_boards: Board[]; board: string; board_title: string; days_span: number; from: string; to: string;
+  total: number; hot: number; indexable: boolean; avg_net: number; median_net: number; avg_pushes: number;
+  days: { d: string; n: number; hot: number }[]; hours: number[];
+  categories: { c: string; n: number }[]; topics: TopicCount[]; fastest: FastItem[]; links: SharedLink[];
 };

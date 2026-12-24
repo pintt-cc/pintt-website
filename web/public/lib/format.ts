@@ -185,3 +185,11 @@ export function pageParam(v: string | string[] | undefined, max: number): number
   if (!/^\d{1,9}$/.test(s.trim())) return 1;
   return Math.max(1, Math.min(max, parseInt(s, 10)));
 }
+
+/** 幾分鐘 → 「不到 1 分鐘」「7 分鐘」「1 小時 5 分」「2 天 3 小時」 */
+export function span(mins: number): string {
+  if (mins < 1) return "不到 1 分鐘";
+  if (mins < 60) return `${mins} 分鐘`;
+  if (mins < 1440) return `${Math.floor(mins / 60)} 小時${mins % 60 ? ` ${mins % 60} 分` : ""}`;
+  return `${Math.floor(mins / 1440)} 天${Math.floor((mins % 1440) / 60) ? ` ${Math.floor((mins % 1440) / 60)} 小時` : ""}`;
+}

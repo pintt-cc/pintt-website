@@ -17,6 +17,8 @@ type Sm = {
   cats?: { board: string; c: string }[];
   topics?: string[];
   memes?: boolean;
+  links?: boolean;
+  board_stats?: string[];
   meme_pages?: number[];
   threads?: { board: string; root: string }[];
 };
@@ -63,6 +65,9 @@ function pageUrls(sm: Sm): [string, string][] {
     ["/boards", "<changefreq>daily</changefreq>"],
     ["/topics", "<changefreq>daily</changefreq>"],
     ...(sm.memes ? [["/memes", "<changefreq>hourly</changefreq>"] as [string, string]] : []),
+    ...(sm.links ? [["/links", "<changefreq>hourly</changefreq>"] as [string, string]] : []),
+    ["/fastest", "<changefreq>hourly</changefreq>"],
+    ...(sm.board_stats ?? []).map((b): [string, string] => [`/b/${enc(b)}/stats`, "<changefreq>daily</changefreq>"]),
     ...(sm.meme_pages ?? []).map((id): [string, string] => [`/meme/${id}`, ""]),
     ["/about", ""],
     ...(sm.trend_boards ?? []).map((b): [string, string] => [`/b/${enc(b)}`, "<changefreq>hourly</changefreq>"]),

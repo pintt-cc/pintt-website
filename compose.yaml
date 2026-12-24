@@ -80,6 +80,12 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
     environment:
+      # 記憶體：glibc 預設每個執行緒各有一塊配置區（arena），解過大圖後空出來的記憶體留在各區不還給系統。
+      # 2026-12-24 量到閒置時仍佔 931 MB（28 塊各 30～56 MB），再解一張大圖就超過 1 GB 被系統砍掉。
+      # 限制成 2 塊；256 KB 以上的配置（圖片緩衝）直接向系統要，用完立刻歸還。
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_MMAP_THRESHOLD_: "262144"
+      MALLOC_TRIM_THRESHOLD_: "1048576"
       DB_HOST: db
       DB_NAME: pintt
       DB_USER: pintt_imager

@@ -242,6 +242,8 @@ const CONTENT_TABLES: &[&str] = &[
     "archive.articles", "archive.pushes", "archive.article_versions",
     "archive.snapshots", "archive.article_links", "archive.article_signatures", "archive.signatures", "archive.images",
     "archive.image_sources", "archive.link_previews", "archive.short_links", "ops.offsite_images",
+    // 補舊文存下來的列表（最多約 2 GB），完整備份才帶
+    "archive.backfill_lists",
 ];
 
 async fn dump(ctx: &Ctx, t: &Target, name: &str, exclude_data: &[&str]) -> Result<(u64, usize, Vec<u8>)> {

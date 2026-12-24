@@ -9,6 +9,8 @@
     "start": "node server.js"
   },
   "dependencies": {
+    "@expo-google-fonts/noto-sans-tc": "0.4.4",
+    "@resvg/resvg-js": "2.6.2",
     "next": "^16.4.6",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
